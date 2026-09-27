@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import copy
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Generator, Optional, Sequence
+from xml.etree import ElementTree as ET
 
 # Rust-backed EVTX parser (preferred — 200x faster)
 try:
@@ -16,8 +21,6 @@ except ImportError:
 # Pure-Python fallback
 try:
     from Evtx.Evtx import Evtx
-    from Evtx.Views import evtx_file_xml_view
-    from xml.etree import ElementTree as ET
     EVTX_PYTHON_AVAILABLE = True
 except ImportError:
     EVTX_PYTHON_AVAILABLE = False
@@ -34,85 +37,150 @@ from ..config import (
 # ---------------------------------------------------------------------------
 # In-memory EVTX cache
 # ---------------------------------------------------------------------------
-# After first parse of an EVTX file, stores all parsed events so subsequent
-# queries skip file I/O and json.loads entirely.  Keyed by (path, size, mtime).
-# LRU eviction when cache exceeds MAX_CACHE_FILES.
+# A cache entry is one exact scan scope; a shorter prefix is never reused as
+# an exhaustive scan. Source identity uses nanosecond timestamps.
+MAX_CACHE_FILES = 10
 
-MAX_CACHE_FILES = 10  # max distinct EVTX files to keep cached
 
 class _EvtxCacheEntry:
-    __slots__ = ("events", "raw_strings", "total_events")
+    def __init__(self, events, raw_strings, ordinals, scanned_records,
+                 parse_errors, scan_complete):
+        self.events = events
+        self.raw_strings = raw_strings
+        self.ordinals = ordinals
+        self.scanned_records = scanned_records
+        self.parse_errors = parse_errors
+        self.scan_complete = scan_complete
+        self.total_events = len(events)
 
-    def __init__(self, events: list[dict[str, Any]], raw_strings: list[str], total_events: int):
-        self.events = events          # parsed event_data dicts
-        self.raw_strings = raw_strings  # raw JSON strings (for contains/not_contains)
-        self.total_events = total_events
 
-
-# OrderedDict for LRU: key = (resolved_path, file_size, file_mtime)
 from collections import OrderedDict
 _evtx_cache: OrderedDict[tuple, _EvtxCacheEntry] = OrderedDict()
 
 
 def _cache_key(evtx_path: Path) -> tuple:
-    """Return cache key based on resolved path + mtime + size."""
     stat = evtx_path.stat()
-    return (str(evtx_path.resolve()), stat.st_size, stat.st_mtime)
+    return (str(evtx_path.resolve()), stat.st_size, stat.st_mtime_ns)
 
 
-def _get_cached(evtx_path: Path) -> Optional[_EvtxCacheEntry]:
-    """Return cached entry if valid, or None. Moves to end for LRU."""
-    key = _cache_key(evtx_path)
-    entry = _evtx_cache.get(key)
-    if entry is not None:
-        _evtx_cache.move_to_end(key)
-    return entry
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True).encode()).hexdigest()
 
 
-def _put_cache(evtx_path: Path, entry: _EvtxCacheEntry) -> None:
-    """Store cache entry with LRU eviction."""
-    key = _cache_key(evtx_path)
-    _evtx_cache[key] = entry
-    _evtx_cache.move_to_end(key)
-    while len(_evtx_cache) > MAX_CACHE_FILES:
-        _evtx_cache.popitem(last=False)
+def _encode_token(value: dict) -> str:
+    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def _decode_token(token: str, label: str) -> dict:
+    if not isinstance(token, str) or not token or len(token) > 2048:
+        raise ValueError(f"Invalid {label}")
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise ValueError
+        value = json.loads(base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
+        if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
+            raise ValueError
+        return value
+    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
+        raise ValueError(f"Invalid {label}") from exc
+
+
+def make_evtx_cursor(query_ref: str, offset: int) -> str:
+    """Encode a versioned query-bound continuation (not an authorization token)."""
+    if not isinstance(query_ref, str) or not re.fullmatch(r"[0-9a-f]{64}", query_ref):
+        raise ValueError("Invalid query_ref")
+    _validate_integer(offset, "offset", 0)
+    return _encode_token({"v": 1, "q": query_ref, "o": offset})
+
+
+def _event_ref(source: tuple, ordinal: int) -> str:
+    return _encode_token({"v": 1, "s": _digest(source), "r": ordinal})
 
 
 def evtx_clear_cache() -> int:
-    """Clear the EVTX cache. Returns number of entries cleared."""
     count = len(_evtx_cache)
     _evtx_cache.clear()
     return count
 
 
+def _raw_records(evtx_path: Path):
+    """Yield raw record slots, including exceptions, from either backend."""
+    if EVTX_RUST_AVAILABLE:
+        parser = _evtx_rust.PyEvtxParser(str(evtx_path))
+        yield from parser.records_json()
+    else:
+        with Evtx(str(evtx_path)) as evtx:
+            for record in evtx.records():
+                try:
+                    yield {"data": record.xml()}
+                except Exception as exc:
+                    yield exc
+
+
 def _populate_cache(evtx_path: Path, max_scan: int) -> _EvtxCacheEntry:
-    """Parse an EVTX file and store all events in cache."""
-    events: list[dict[str, Any]] = []
-    raw_strings: list[str] = []
-    scanned = 0
+    events, raw_strings, ordinals = [], [], []
+    scanned = errors = 0
+    complete = False
+    records = iter(_raw_records(evtx_path))
+    try:
+        while scanned < max_scan:
+            try:
+                record = next(records)
+            except StopIteration:
+                complete = True
+                break
+            except Exception:
+                # An iterator failure cannot establish EOF or allow safe resume.
+                errors += 1
+                break
+            scanned += 1
+            try:
+                if isinstance(record, Exception):
+                    raise record
+                raw = record["data"]
+                if EVTX_RUST_AVAILABLE:
+                    event = extract_event_data_json(json.loads(raw))
+                else:
+                    event = extract_event_data(xml_to_dict(ET.fromstring(raw)))
+                events.append(event)
+                raw_strings.append(raw)
+                ordinals.append(scanned)
+            except Exception:
+                errors += 1
+        if scanned == max_scan:
+            # Lookahead establishes whether an exact-boundary scan reached EOF.
+            # This slot is not parsed, counted, or added to the cached prefix.
+            try:
+                next(records)
+            except StopIteration:
+                complete = True
+            except Exception:
+                errors += 1
+    finally:
+        close = getattr(records, "close", None)
+        if close:
+            close()
+    return _EvtxCacheEntry(events, raw_strings, ordinals, scanned, errors, complete)
 
-    parser = _evtx_rust.PyEvtxParser(str(evtx_path))
-    for record in parser.records_json():
-        if isinstance(record, Exception):
-            continue
-        scanned += 1
-        if scanned > max_scan:
-            break
 
-        data_str = record["data"]
-        try:
-            event_dict = json.loads(data_str)
-        except (json.JSONDecodeError, ValueError):
-            continue
+def _get_cached(evtx_path: Path, max_scan: int = MAX_SCAN_EVENTS) -> _EvtxCacheEntry:
+    source = _cache_key(evtx_path)
+    key = source + (max_scan, EVTX_RUST_AVAILABLE)
+    if key not in _evtx_cache:
+        entry = _populate_cache(evtx_path, max_scan)
+        if _cache_key(evtx_path) != source:
+            raise ValueError("EVTX source changed during scan; retry the query")
+        _evtx_cache[key] = entry
+    _evtx_cache.move_to_end(key)
+    while len(_evtx_cache) > MAX_CACHE_FILES:
+        _evtx_cache.popitem(last=False)
+    return _evtx_cache[key]
 
-        event_data = extract_event_data_json(event_dict)
-        events.append(event_data)
-        raw_strings.append(data_str)
 
-    entry = _EvtxCacheEntry(events, raw_strings, len(events))
-    _put_cache(evtx_path, entry)
-    return entry
-# ---------------------------------------------------------------------------
+def _validate_integer(value: int, name: str, minimum: int) -> None:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
 
 
 def check_evtx_available() -> None:
@@ -147,6 +215,12 @@ def parse_evtx_timestamp(timestamp_str: str) -> Optional[datetime]:
     if m:
         timestamp_str = timestamp_str[:m.start()] + m.group()[:7] + timestamp_str[m.end():]
     
+    try:
+        parsed = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
     for fmt in formats:
         try:
             dt = datetime.strptime(timestamp_str, fmt)
@@ -207,6 +281,7 @@ def xml_to_dict(element: ET.Element, strip_ns: bool = True) -> dict[str, Any]:
 def extract_event_data(event_dict: dict) -> dict[str, Any]:
     """Extract and flatten event data for easier querying"""
     result = {
+        "EventRecordID": None,
         "EventID": None,
         "TimeCreated": None,
         "Computer": None,
@@ -240,6 +315,10 @@ def extract_event_data(event_dict: dict) -> dict[str, Any]:
         result["TimeCreated"] = time_created.get("@attributes", {}).get("SystemTime")
     else:
         result["TimeCreated"] = time_created
+
+    # Preserve record IDs without numeric coercion.
+    record_id = system.get("EventRecordID")
+    result["EventRecordID"] = record_id.get("#text") if isinstance(record_id, dict) else record_id
 
     # Other system fields
     result["Computer"] = system.get("Computer")
@@ -295,7 +374,7 @@ def _flatten_dict(d: dict, result: dict, prefix: str) -> None:
         new_key = f"{prefix}{key}" if prefix else key
         if isinstance(value, dict):
             # Check if it's a simple value dict with just #text
-            if "#text" in value and len([k for k in value.keys() if not k.startswith("@") and not k.startswith("#")]) == 1:
+            if "#text" in value and len([k for k in value.keys() if not k.startswith("@") and not k.startswith("#")]) == 0:
                 result[new_key] = value["#text"]
             else:
                 _flatten_dict(value, result, f"{new_key}.")
@@ -317,6 +396,7 @@ def extract_event_data_json(event_dict: dict) -> dict[str, Any]:
     simpler and faster than the XML-based ``extract_event_data()``.
     """
     result: dict[str, Any] = {
+        "EventRecordID": None,
         "EventID": None,
         "TimeCreated": None,
         "Computer": None,
@@ -351,6 +431,10 @@ def extract_event_data_json(event_dict: dict) -> dict[str, Any]:
     else:
         result["TimeCreated"] = time_created
 
+    # Preserve record IDs without numeric coercion.
+    record_id = system.get("EventRecordID")
+    result["EventRecordID"] = record_id.get("#text") if isinstance(record_id, dict) else record_id
+
     # Other system fields
     result["Computer"] = system.get("Computer")
     result["Channel"] = system.get("Channel")
@@ -384,6 +468,25 @@ def extract_event_data_json(event_dict: dict) -> dict[str, Any]:
     return result
 
 
+def _filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider):
+    ids = set(event_ids) if event_ids else None
+    positive = [re.compile(re.escape(t), re.IGNORECASE) for t in contains or []]
+    negative = [re.compile(re.escape(t), re.IGNORECASE) for t in not_contains or []]
+    for i, event in enumerate(cached.events):
+        if ids and event["EventID"] not in ids:
+            continue
+        if provider and event["Provider"] != provider:
+            continue
+        if start_time or end_time:
+            when = parse_evtx_timestamp(event["TimeCreated"])
+            if when is None or (start_time and when < start_time) or (end_time and when > end_time):
+                continue
+        raw = cached.raw_strings[i]
+        if any(not p.search(raw) for p in positive) or any(p.search(raw) for p in negative):
+            continue
+        yield i
+
+
 def iter_evtx_events(
     evtx_path: str | Path,
     start_time: Optional[datetime] = None,
@@ -394,165 +497,106 @@ def iter_evtx_events(
     provider: Optional[str] = None,
     max_scan: int = MAX_SCAN_EVENTS,
 ) -> Generator[dict[str, Any], None, None]:
-    """
-    Iterate over events in an EVTX file with filtering.
-
-    Uses the Rust-backed evtx library when available (200x+ faster).
-    Falls back to python-evtx if the Rust library is not installed.
-    """
+    """Iterate normalized copies in physical file-record order."""
     check_evtx_available()
-
-    evtx_path = Path(evtx_path)
-    if not evtx_path.exists():
-        raise FileNotFoundError(f"EVTX file not found: {evtx_path}")
-
-    if EVTX_RUST_AVAILABLE:
-        yield from _iter_evtx_rust(
-            evtx_path, start_time, end_time, event_ids,
-            contains, not_contains, provider, max_scan,
-        )
-    else:
-        yield from _iter_evtx_python(
-            evtx_path, start_time, end_time, event_ids,
-            contains, not_contains, provider, max_scan,
-        )
-
-
-def _iter_evtx_rust(
-    evtx_path: Path,
-    start_time: Optional[datetime],
-    end_time: Optional[datetime],
-    event_ids: Optional[Sequence[int]],
-    contains: Optional[Sequence[str]],
-    not_contains: Optional[Sequence[str]],
-    provider: Optional[str],
-    max_scan: int,
-) -> Generator[dict[str, Any], None, None]:
-    """Fast path using Rust evtx library with JSON output + in-memory cache."""
-
-    # --- Populate cache if needed ---
-    cached = _get_cached(evtx_path)
-    if cached is None:
-        cached = _populate_cache(evtx_path, max_scan)
-
-    # --- Filter cached events ---
-    event_ids_set = set(event_ids) if event_ids else None
-
-    # Pre-compile case-insensitive regex for contains/not_contains
-    contains_pat = None
-    if contains:
-        contains_pat = [re.compile(re.escape(t), re.IGNORECASE) for t in contains]
-    not_contains_pat = None
-    if not_contains:
-        not_contains_pat = re.compile(
-            "|".join(re.escape(t) for t in not_contains), re.IGNORECASE,
-        )
-
-    for i, event_data in enumerate(cached.events):
-        # Event ID filter (direct int comparison on cached dict)
-        if event_ids_set and event_data["EventID"] not in event_ids_set:
-            continue
-
-        # Provider filter
-        if provider and event_data["Provider"] != provider:
-            continue
-
-        # Time filters
-        if start_time or end_time:
-            event_time = parse_evtx_timestamp(event_data["TimeCreated"])
-            if event_time:
-                if start_time and event_time < start_time:
-                    continue
-                if end_time and event_time > end_time:
-                    continue
-
-        # Contains/not_contains filter on raw JSON string
-        if contains_pat or not_contains_pat:
-            raw = cached.raw_strings[i]
-            if contains_pat:
-                if not all(p.search(raw) for p in contains_pat):
-                    continue
-            if not_contains_pat:
-                if not_contains_pat.search(raw):
-                    continue
-
-        # Return a copy with raw JSON reference
-        result = dict(event_data)
+    _validate_integer(max_scan, "max_scan", 1)
+    start_time, end_time = _validate_times(start_time, end_time)
+    path = Path(evtx_path)
+    source = _cache_key(path)
+    cached = _get_cached(path, max_scan)
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during scan; retry the query")
+    for i in _filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider):
+        result = copy.deepcopy(cached.events[i])
         result["_raw_xml"] = cached.raw_strings[i]
+        result["event_ref"] = _event_ref(source, cached.ordinals[i])
         yield result
 
 
-def _iter_evtx_python(
-    evtx_path: Path,
-    start_time: Optional[datetime],
-    end_time: Optional[datetime],
-    event_ids: Optional[Sequence[int]],
-    contains: Optional[Sequence[str]],
-    not_contains: Optional[Sequence[str]],
-    provider: Optional[str],
-    max_scan: int,
-) -> Generator[dict[str, Any], None, None]:
-    """Fallback path using pure-Python python-evtx library."""
+_SYSTEM_FIELDS = ("EventRecordID", "EventID", "TimeCreated", "Computer", "Channel", "Provider")
+_COMPACT_DATA_FIELDS = {
+    "ProcessName", "ProcessId", "ProcessID", "ClientProcessName", "ClientProcessId",
+    "NewProcessName", "ParentProcessName", "CommandLine", "UserName", "Username",
+    "DomainName", "UserDomain", "SubjectUserName", "SubjectDomainName", "SubjectLogonId",
+    "TargetUserName", "TargetDomainName", "TargetLogonId", "TargetUserSid", "SubjectUserSid",
+    "LogonType", "IpAddress", "IpPort", "ClientIP", "ClientIPAddress", "ClientAddress",
+    "WorkstationName", "TargetName", "TargetServerName", "ServerName", "Status", "SubStatus",
+    "ObjectName", "ObjectDN", "AttributeLDAPDisplayName", "AttributeValue", "ServiceName",
+    "TaskName", "AuthenticationPackageName", "LogonProcessName", "NtlmVersion", "NtlmUsageReason",
+}
+_MISSING = object()
 
-    event_ids_set = set(event_ids) if event_ids else None
 
-    # Pre-compile regex for contains/not_contains
-    contains_pat = None
-    if contains:
-        contains_pat = [re.compile(re.escape(t), re.IGNORECASE) for t in contains]
-    not_contains_pat = None
-    if not_contains:
-        not_contains_pat = re.compile(
-            "|".join(re.escape(t) for t in not_contains), re.IGNORECASE,
-        )
+def _paths(value: dict, prefix: str = ""):
+    for key, item in value.items():
+        path = f"{prefix}.{key}" if prefix else key
+        yield path
+        if isinstance(item, dict):
+            yield from _paths(item, path)
 
-    scanned = 0
 
-    with Evtx(str(evtx_path)) as evtx:
-        for xml_str, record in evtx_file_xml_view(evtx.get_file_header()):
-            scanned += 1
-            if scanned > max_scan:
-                break
+def _field_value(event: dict, path: str):
+    # UserData is flattened, so consume literal dotted keys before traversing.
+    if path in event:
+        return event[path]
+    head, separator, tail = path.partition(".")
+    child = event.get(head, _MISSING)
+    if separator and isinstance(child, dict):
+        return _field_value(child, tail)
+    return _MISSING
 
-            try:
-                # Content filters on raw string (before expensive XML parse)
-                if contains_pat:
-                    if not all(p.search(xml_str) for p in contains_pat):
-                        continue
 
-                if not_contains_pat:
-                    if not_contains_pat.search(xml_str):
-                        continue
+def _resolve_fields(fields, cached, compact):
+    known = set(_SYSTEM_FIELDS) | {"EventData", "UserData", "_raw_xml", "event_ref", "timestamp_second"}
+    for event in cached.events:
+        known.update(_paths(event))
+    if fields is None:
+        if not compact:
+            return None
+        default_fields = list(_SYSTEM_FIELDS[:4]) + sorted(
+            path for path in known if path.startswith(("EventData.", "UserData."))
+            and path.rsplit(".", 1)[-1] in _COMPACT_DATA_FIELDS)
+        return [(field, field) for field in default_fields]
+    if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence) or not fields:
+        raise ValueError("fields must be a nonempty list of field names")
+    resolved = []
+    for field in fields:
+        if not isinstance(field, str) or not field or len(field) > 512:
+            raise ValueError("fields must contain nonempty field names")
+        if field.startswith("System.") and field[7:] in _SYSTEM_FIELDS:
+            canonical = field[7:]
+        elif "." in field:
+            # Explicit data paths are valid even when absent from this scan.
+            if field not in known and not field.startswith(("EventData.", "UserData.")):
+                raise ValueError(f"Unknown field: {field}")
+            canonical = field
+        else:
+            candidates = {path for path in known if path == field or
+                          (path.startswith(("EventData.", "UserData.")) and path.rsplit(".", 1)[-1] == field)}
+            if len(candidates) > 1:
+                raise ValueError(f"Ambiguous field alias: {field}; use a canonical dotted path")
+            if not candidates and field in _COMPACT_DATA_FIELDS:
+                candidates = {f"EventData.{field}"}
+            if not candidates:
+                raise ValueError(f"Unknown field alias: {field}; use EventData.{field} or UserData.<path>")
+            canonical = next(iter(candidates))
+        resolved.append((field, canonical))
+    return resolved
 
-                # Parse XML
-                root = ET.fromstring(xml_str)
-                event_dict = xml_to_dict(root)
-                event_data = extract_event_data(event_dict)
 
-                # Event ID filter
-                if event_ids_set and event_data["EventID"] not in event_ids_set:
-                    continue
-
-                # Provider filter
-                if provider and event_data["Provider"] != provider:
-                    continue
-
-                # Time filters
-                if start_time or end_time:
-                    event_time = parse_evtx_timestamp(event_data["TimeCreated"])
-                    if event_time:
-                        if start_time and event_time < start_time:
-                            continue
-                        if end_time and event_time > end_time:
-                            continue
-
-                # Add raw XML for reference
-                event_data["_raw_xml"] = xml_str
-
-                yield event_data
-
-            except ET.ParseError:
-                continue
+def _validate_times(start_time, end_time):
+    normalized = []
+    for name, value in (("start_time", start_time), ("end_time", end_time)):
+        if value is not None:
+            if not isinstance(value, datetime):
+                raise ValueError(f"{name} must be a datetime")
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"{name} must include a timezone")
+            value = value.astimezone(timezone.utc)
+        normalized.append(value)
+    if all(value is not None for value in normalized) and normalized[0] > normalized[1]:
+        raise ValueError("start_time must not be after end_time")
+    return normalized
 
 
 def get_evtx_events(
@@ -566,85 +610,122 @@ def get_evtx_events(
     limit: int = MAX_EVTX_RESULTS,
     offset: int = 0,
     fields: Optional[Sequence[str]] = None,
+    compact: bool = False,
+    timestamp_precision: str = "full",
+    cursor: Optional[str] = None,
+    max_scan: int = MAX_SCAN_EVENTS,
 ) -> dict[str, Any]:
-    """
-    Get events from an EVTX file with filtering.
+    """Query a bounded scan in file-record order, preserving original timestamps.
 
-    Args:
-        evtx_path: Path to the .evtx file
-        start_time: Only return events after this time
-        end_time: Only return events before this time
-        event_ids: Only return events with these Event IDs
-        contains: Only return events containing ALL of these strings
-        not_contains: Exclude events containing ANY of these strings
-        provider: Only return events from this provider
-        limit: Maximum number of results to return
-        offset: Number of matching events to skip (for pagination)
-        fields: Only include these fields in output (for smaller responses)
+    timestamp_precision="both" adds timestamp_second as YYYY-MM-DD HH:MM:SS
+    in UTC. Datetime bounds must include a timezone.
 
-    Returns:
-        Dict with events list and metadata (total_matched, returned, truncated)
+    Explicit dotted data fields may be absent in heterogeneous records. Bare
+    aliases must resolve uniquely across the scanned source. Counts are exact
+    only after EOF with no parser errors. A scan cap requires a new query with
+    a larger max_scan; page continuations traverse only the current scan scope.
     """
+    check_evtx_available()
+    _validate_integer(limit, "limit", 1)
+    _validate_integer(offset, "offset", 0)
+    _validate_integer(max_scan, "max_scan", 1)
+    if type(compact) is not bool:
+        raise ValueError("compact must be a boolean")
+    if timestamp_precision not in ("full", "both"):
+        raise ValueError("timestamp_precision must be 'full' or 'both'")
+    start_time, end_time = _validate_times(start_time, end_time)
+    path = Path(evtx_path)
+    source = _cache_key(path)
+    query_ref = _digest({"source": source, "start": start_time.isoformat() if start_time else None,
+                         "end": end_time.isoformat() if end_time else None,
+                         "ids": sorted(set(event_ids)) if event_ids else None,
+                         "contains": sorted(set(contains)) if contains else None,
+                         "not_contains": sorted(set(not_contains)) if not_contains else None,
+                         "provider": provider, "fields": fields, "compact": compact,
+                         "precision": timestamp_precision, "order": "file-record-v1", "max_scan": max_scan})
+    if cursor is not None:
+        decoded = _decode_token(cursor, "cursor")
+        if set(decoded) != {"v", "q", "o"} or decoded["q"] != query_ref:
+            raise ValueError("Cursor source or query changed; restart without a cursor")
+        _validate_integer(decoded["o"], "cursor offset", 0)
+        if offset not in (0, decoded["o"]):
+            raise ValueError("offset conflicts with cursor")
+        offset = decoded["o"]
+    cached = _get_cached(path, max_scan)
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during scan; retry the query")
+    projection = _resolve_fields(fields, cached, compact)
+    matched = list(_filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider))
     results = []
-    total_matched = 0
-    skipped = 0
-    truncated = False
-
-    for event in iter_evtx_events(
-        evtx_path,
-        start_time=start_time,
-        end_time=end_time,
-        event_ids=event_ids,
-        contains=contains,
-        not_contains=not_contains,
-        provider=provider,
-    ):
-        total_matched += 1
-
-        # Skip events for pagination offset
-        if skipped < offset:
-            skipped += 1
-            continue
-
-        # Skip if we've hit the limit (but keep counting total)
-        if len(results) >= limit:
-            truncated = True
-            continue
-
-        # Field projection
-        if fields:
+    for i in matched[offset:offset + limit]:
+        event = copy.deepcopy(cached.events[i])
+        event["event_ref"] = _event_ref(source, cached.ordinals[i])
+        if timestamp_precision == "both":
+            when = parse_evtx_timestamp(event.get("TimeCreated"))
+            event["timestamp_second"] = when.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if when else None
+        if projection is not None:
+            event["_raw_xml"] = cached.raw_strings[i]
             projected = {}
-            for field in fields:
-                if field in event:
-                    projected[field] = event[field]
-                elif "." in field:
-                    # Handle nested fields like "EventData.TargetUserName"
-                    parts = field.split(".")
-                    value = event
-                    for part in parts:
-                        if isinstance(value, dict):
-                            value = value.get(part)
-                        else:
-                            value = None
-                            break
-                    if value is not None:
-                        projected[field] = value
+            for field, canonical in projection:
+                value = _field_value(event, canonical)
+                if value is not _MISSING:
+                    projected[field] = value
+            projected["event_ref"] = event["event_ref"]
+            if timestamp_precision == "both":
+                projected["timestamp_second"] = event["timestamp_second"]
             event = projected
-        else:
-            # Remove raw XML by default to save space
-            event.pop("_raw_xml", None)
-
         results.append(event)
-
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during query; retry the query")
+    more = offset + len(results) < len(matched)
+    next_offset = offset + len(results) if more else None
     return {
-        "events": results,
-        "total_matched": total_matched,
-        "returned": len(results),
-        "offset": offset,
-        "truncated": truncated,
-        "limit": limit,
-        "next_offset": offset + len(results) if truncated else None,
+        "events": results, "total_matched": len(matched), "returned": len(results),
+        "offset": offset, "limit": limit, "truncated": more or not cached.scan_complete,
+        "next_offset": next_offset,
+        "next_cursor": make_evtx_cursor(query_ref, next_offset) if next_offset is not None else None,
+        "query_ref": query_ref, "scan_complete": cached.scan_complete,
+        "scan_limit_hit": not cached.scan_complete and cached.scanned_records == max_scan,
+        "scanned_records": cached.scanned_records, "parse_errors": cached.parse_errors,
+        "total_matched_exact": cached.scan_complete and cached.parse_errors == 0,
+        "result_set_complete": cached.scan_complete and cached.parse_errors == 0 and not more,
     }
+
+
+def get_evtx_event(evtx_path: str | Path, event_ref: str, include_raw: bool = False) -> dict[str, Any]:
+    """Return a normalized event within the first 1,000,000 physical records.
+
+    Backend raw text is included only when include_raw is explicitly true.
+    """
+    check_evtx_available()
+    if type(include_raw) is not bool:
+        raise ValueError("include_raw must be a boolean")
+    path = Path(evtx_path)
+    source = _cache_key(path)
+    decoded = _decode_token(event_ref, "event_ref")
+    if set(decoded) != {"v", "s", "r"} or decoded["s"] != _digest(source):
+        raise ValueError("event_ref belongs to a different or changed source")
+    _validate_integer(decoded["r"], "event_ref record", 1)
+    ordinal = decoded["r"]
+    if ordinal > 1_000_000:
+        raise ValueError("event_ref record exceeds the detail lookup limit of 1000000")
+    # Prefer an existing scan; on a cache miss, stop at the referenced record.
+    cached = next((entry for key, entry in reversed(_evtx_cache.items())
+                   if key[:3] == source and key[-1] == EVTX_RUST_AVAILABLE
+                   and ordinal in entry.ordinals), None)
+    if cached is None:
+        cached = _get_cached(path, ordinal)
+    try:
+        index = cached.ordinals.index(ordinal)
+    except ValueError as exc:
+        raise ValueError("event_ref does not identify a readable record") from exc
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during lookup; retry the query")
+    event = copy.deepcopy(cached.events[index])
+    event["event_ref"] = event_ref
+    if include_raw:
+        event["_raw_xml"] = cached.raw_strings[index]
+    return event
 
 
 def list_evtx_files(
@@ -755,6 +836,12 @@ def search_security_events(
     event_type: str,
     limit: int = MAX_EVTX_RESULTS,
     offset: int = 0,
+    *,
+    fields: Optional[Sequence[str]] = None,
+    compact: bool = False,
+    timestamp_precision: str = "full",
+    cursor: Optional[str] = None,
+    max_scan: int = MAX_SCAN_EVENTS,
 ) -> dict[str, Any]:
     """
     Search for specific security event types.
@@ -800,7 +887,10 @@ def search_security_events(
         available = ", ".join(event_type_map.keys())
         raise ValueError(f"Unknown event type: {event_type}. Available: {available}")
 
-    return get_evtx_events(evtx_path, event_ids=event_ids, limit=limit, offset=offset)
+    return get_evtx_events(
+        evtx_path, event_ids=event_ids, limit=limit, offset=offset, fields=fields,
+        compact=compact, timestamp_precision=timestamp_precision, cursor=cursor, max_scan=max_scan,
+    )
 
 
 def evtx_attack_summary(

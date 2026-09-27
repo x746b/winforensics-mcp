@@ -2,6 +2,8 @@ from .windows_search_parser import parse_windows_search
 
 from .evtx_parser import (
     get_evtx_events,
+    get_evtx_event,
+    make_evtx_cursor,
     list_evtx_files,
     get_evtx_stats,
     search_security_events,
@@ -164,6 +166,8 @@ __all__ = [
     "parse_windows_search",
     # EVTX
     "get_evtx_events",
+    "get_evtx_event",
+    "make_evtx_cursor",
     "list_evtx_files",
     "get_evtx_stats",
     "search_security_events",
