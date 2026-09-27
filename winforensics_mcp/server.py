@@ -14,6 +14,7 @@ from jsonschema import validate as validate_json_schema
 
 from .evtx_response import (
     COMPACT_RESPONSE_CHARS, EVTX_PAGE_SCHEMA, EVTX_DETAIL_SCHEMA, EVTX_EXPORT_SCHEMA,
+    SECURITY_DESCRIPTOR_SCHEMA, security_descriptor_response,
     evtx_query_response, evtx_detail_response, evtx_export_response, evtx_error_response, validate_budget,
 )
 
@@ -390,6 +391,58 @@ def _evtx_export_schema() -> dict[str, Any]:
     }
 
 
+def _evtx_ntlm_schema() -> dict[str, Any]:
+    controls = _evtx_query_properties()
+    return {
+        "type": "object", "additionalProperties": False, "required": ["evtx_path"],
+        "properties": {
+            "evtx_path": {"type": "string"},
+            **{key: {"type": "string", "maxLength": 1024} for key in
+               ("process", "username", "domain", "client_ip")},
+            "event_ids": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                          "items": {"type": "integer", "enum": [4021, 4022, 4023]}},
+            "status": {"type": "string", "enum": ["success", "failure", "unknown"]},
+            "start_time": {"type": "string", "minLength": 1, "description": "Aware ISO time."},
+            "end_time": {"type": "string", "minLength": 1},
+            "aggregate": {"type": "boolean", "default": True},
+            "order": {"type": "string", "enum": ["rare_first", "chronological"], "default": "rare_first"},
+            "unusual_only": {"type": "boolean", "default": False,
+                             "description": "Keep only process/user/domain/computer tuples whose frequency is at most rarity_threshold. Rarity is not an attack verdict."},
+            "rarity_threshold": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": 1},
+            "overview_limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            **{key: controls[key] for key in ("limit", "offset", "cursor", "max_scan")},
+            "max_chars": {**controls["max_chars"], "default": COMPACT_RESPONSE_CHARS,
+                          "description": "Budget includes rows and bounded overview; default 12000."},
+        },
+    }
+
+
+def _security_descriptor_schema(*, from_event: bool) -> dict[str, Any]:
+    properties = {
+        "encoding": {"type": "string", "enum": ["hex", "base64"],
+                     "description": "Explicit representation of the descriptor bytes. No encoding guessing or SDDL conversion."},
+        "max_aces": {"type": "integer", "minimum": 0, "maximum": 256, "default": 32,
+                     "description": "Global emitted-ACE cap across SACL and DACL. The complete bounded input is still structurally validated; omissions are explicit."},
+        "max_chars": {"type": "integer", "minimum": 1024, "maximum": MAX_RESPONSE_CHARS,
+                      "default": COMPACT_RESPONSE_CHARS,
+                      "description": "Description budget; if too small, reduce max_aces or increase max_chars."},
+    }
+    if from_event:
+        properties.update({
+            "evtx_path": {"type": "string"},
+            "event_ref": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "field": {"type": "string", "minLength": 1, "maxLength": 256,
+                      "default": "EventData.AttributeValue"},
+        })
+        required = ["evtx_path", "event_ref", "encoding"]
+    else:
+        properties["value"] = {"type": "string", "maxLength": 131074,
+                               "description": "Explicitly encoded self-relative security descriptor, at most 65536 decoded bytes."}
+        required = ["value", "encoding"]
+    return {"type": "object", "additionalProperties": False,
+            "properties": properties, "required": required}
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available forensics tools"""
@@ -465,6 +518,24 @@ async def list_tools() -> list[Tool]:
             description="Persist all selected EVTX matches in a unique JSONL file with SHA-256 and a bounded preview. Explicit scan/row caps report incomplete; preview clipping does not discard file rows.",
             inputSchema=_evtx_export_schema(),
             outputSchema=EVTX_EXPORT_SCHEMA,
+        ),
+        Tool(
+            name="evtx_ntlm_operational_summary",
+            description="Summarize NTLM Operational events 4021/4022/4023, aggregate repeated shapes, and explicitly order rare process/user combinations first. Preserves counts, timestamps and event references, with bounded distributions and honest unknown statuses.",
+            inputSchema=_evtx_ntlm_schema(),
+            outputSchema=EVTX_PAGE_SCHEMA,
+        ),
+        Tool(
+            name="security_descriptor_decode",
+            description="Decode bounded self-relative Windows security-descriptor bytes from explicit hex or base64. Reports owner/group, ACL states, ACE masks/SIDs and structural diagnostics; does not infer effective access.",
+            inputSchema=_security_descriptor_schema(from_event=False),
+            outputSchema=SECURITY_DESCRIPTOR_SCHEMA,
+        ),
+        Tool(
+            name="evtx_describe_security_descriptor",
+            description="Describe a security-descriptor value in a source-bound EVTX event. Preserves provenance and reports source placeholders such as Malformed Security Descriptor without inventing missing SIDs.",
+            inputSchema=_security_descriptor_schema(from_event=True),
+            outputSchema=SECURITY_DESCRIPTOR_SCHEMA,
         ),
         Tool(
             name="evtx_get_event",
@@ -2339,7 +2410,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] |
             return result
         return [TextContent(type="text", text=result)]
     except Exception as e:
-        if name in {"evtx_search", "evtx_security_search", "evtx_get_event", "evtx_correlate_logon_id", "evtx_export"}:
+        if name in {"evtx_search", "evtx_security_search", "evtx_get_event", "evtx_correlate_logon_id", "evtx_export", "evtx_ntlm_operational_summary", "security_descriptor_decode", "evtx_describe_security_descriptor"}:
             # Keep validation/read errors small; source data is never returned in a traceback.
             return evtx_error_response(getattr(e, "message", str(e)))
         logger.exception(f"Error executing tool {name}")
@@ -2460,6 +2531,49 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str | CallToolResult
         if prepared_response is None:
             raise RuntimeError("Exporter did not validate a response before publishing")
         return prepared_response
+
+    elif name == "evtx_ntlm_operational_summary":
+        from .parsers.ntlm_summary import summarize_ntlm_operational
+
+        validate_json_schema(args, _evtx_ntlm_schema())
+        if "cursor" in args and "offset" in args:
+            raise ValueError("Supply cursor or offset, not both")
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        page = summarize_ntlm_operational(
+            args["evtx_path"], process=args.get("process"), username=args.get("username"),
+            domain=args.get("domain"), client_ip=args.get("client_ip"),
+            event_ids=args.get("event_ids"), status=args.get("status"),
+            start_time=datetime.fromisoformat(args["start_time"].replace("Z", "+00:00")) if args.get("start_time") else None,
+            end_time=datetime.fromisoformat(args["end_time"].replace("Z", "+00:00")) if args.get("end_time") else None,
+            aggregate=args.get("aggregate", True), order=args.get("order", "rare_first"),
+            unusual_only=args.get("unusual_only", False), rarity_threshold=args.get("rarity_threshold", 1),
+            limit=args.get("limit", MAX_EVTX_RESULTS), offset=args.get("offset", 0), cursor=args.get("cursor"),
+            max_scan=args.get("max_scan", MAX_SCAN_EVENTS), overview_limit=args.get("overview_limit", 5),
+        )
+        page["result_kind"] = "ntlm_summary"
+        page["aggregate"] = args.get("aggregate", True)
+        response = evtx_query_response(page, max_chars=max_chars, structured=True)
+        validate_json_schema(response.structuredContent, EVTX_PAGE_SCHEMA)
+        return response
+
+    elif name in {"security_descriptor_decode", "evtx_describe_security_descriptor"}:
+        from .parsers.security_descriptor import decode_security_descriptor, describe_evtx_security_descriptor
+
+        from_event = name == "evtx_describe_security_descriptor"
+        validate_json_schema(args, _security_descriptor_schema(from_event=from_event))
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        if from_event:
+            data = describe_evtx_security_descriptor(
+                args["evtx_path"], args["event_ref"], field=args.get("field", "EventData.AttributeValue"),
+                encoding=args["encoding"], max_aces=args.get("max_aces", 32),
+            )
+        else:
+            data = decode_security_descriptor(args["value"], encoding=args["encoding"], max_aces=args.get("max_aces", 32))
+        response = security_descriptor_response(data, max_chars=max_chars)
+        validate_json_schema(response.structuredContent, SECURITY_DESCRIPTOR_SCHEMA)
+        return response
 
     elif name == "evtx_get_event":
         max_chars = args.get("max_chars", MAX_RESPONSE_CHARS)

@@ -340,6 +340,9 @@ The `hunt_ioc` tool searches Prefetch, Amcache, SRUM, MFT, USN, Browser, EVTX, a
 | `evtx_get_event` | Retrieve a full normalized event using its source-bound reference |
 | `evtx_correlate_logon_id` | Join subject/target LUID occurrences within an explicit time window |
 | `evtx_export` | Persist filtered JSONL with a hash, completion diagnostics, and bounded preview |
+| `evtx_ntlm_operational_summary` | Group NTLM 4021/4022/4023 events and surface rare process/user combinations |
+| `security_descriptor_decode` | Decode bounded self-relative descriptor bytes from explicit hex/base64 |
+| `evtx_describe_security_descriptor` | Describe an EVTX attribute descriptor or report its source placeholder |
 | `evtx_security_search` | Pre-built security event searches (logon, process creation, etc.) |
 | `evtx_attack_summary` | Compact TSV summary for rapid triage - one line per event, attack-relevant columns only |
 | `evtx_explain_event_id` | Get Event ID description |
@@ -642,3 +645,111 @@ to fit `max_chars` (default 12,000), reporting `preview_available`,
 the file or change `export_complete`. If even metadata cannot fit, publication
 fails explicitly; increase the response budget. The SHA-256 covers every byte
 written, including newlines, regardless of preview size.
+
+### NTLM Operational summaries and rare-event triage
+
+`evtx_ntlm_operational_summary` selects only the NTLM Operational provider/channel
+and events 4021, 4022, and 4023. Its default response groups repeated shapes,
+orders rare process/user combinations first, and includes a bounded overview:
+
+```json
+{
+  "evtx_path": "/evidence/Microsoft-Windows-NTLM%4Operational.evtx",
+  "max_chars": 12000
+}
+```
+
+Each group retains `count`, `first_timestamp`, `last_timestamp`, a representative
+`event_ref`, and normalized event/computer/process/user/domain/client/target/status
+fields. The grouping key also includes NTLM version, usage reason, and field
+provenance, so different projected meanings are not silently merged. Raw
+placeholder strings such as `Null` and `Not Found` remain literal. `TargetIP` is
+never reclassified as a client IP. `client_ip_source` and `target_service_source`
+identify the source fields used to populate the compact row.
+
+`pair_frequency` counts exact `(Computer, domain, process, user)` tuples in the
+selected events before rarity filtering. `order: "rare_first"` sorts low-frequency
+pairs first, with stable time/file ordering as tie breakers. `unusual_only: true`
+keeps pairs at or below `rarity_threshold` (default 1). This is a frequency-based
+triage signal, not a verdict that an event is malicious. `order: "chronological"`
+and `aggregate: false` offer explicit alternatives. Ordinary `evtx_search` order
+is unchanged.
+
+Filters include `process`, `username`, `domain` (exact, case-insensitive),
+`client_ip` (exact), event ID, interpreted `status`, and aware ISO time bounds.
+The original raw status is retained separately from `status_outcome`: zero is
+success, the verified `0xc000006d` logon-failure code is failure, and absent or
+unrecognized values remain unknown. This deliberately limited interpretation
+uses the [Microsoft authentication status definitions](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-apds/172385bd-8812-42e7-a278-3b8a57a47dbd).
+
+`overview` includes event-ID counts, top processes/users, rare-pair examples, and
+time bounds. `overview_limit` bounds each ranked list to 1–10 entries (default 5).
+`matched_events` counts filtered events before `unusual_only`; `total_matched`
+counts the resulting groups or event rows being paginated. Source scan failures
+and caps retain the existing completeness diagnostics. `rarity_exact: false`
+means rarity is provisional: a pair seen once in a prefix may occur again later.
+With `unusual_only`, totals can therefore increase or decrease when the scan is
+expanded, rather than serving as a lower bound. Missing or invalid event
+timestamps do not disappear from an unbounded query: timestamp diagnostics and
+`time_bounds_complete` describe uncertain bounds. Raw timestamp strings are
+preserved in event rows and group bounds. Summary ordering and bounds compare
+all recorded fractional digits, including Windows 100-nanosecond timestamps;
+unsupported timestamp forms make the bounds explicitly incomplete. The shared
+start/end filtering primitive still has the documented microsecond comparison
+precision.
+
+Rows and overview share `max_chars`; whole-row continuation uses the same cursor
+contract as other EVTX queries. A group is never split to fit a response. Follow
+`next_cursor` to reach remaining groups. Group counts across all pages preserve
+the selected event total (after any explicitly requested rarity filter).
+
+### Bounded security-descriptor descriptions
+
+`security_descriptor_decode` accepts explicit hex or base64 representations of a
+self-relative Windows security descriptor. It reports raw lengths/hashes,
+control flags, owner/group SIDs, ACL states, supported ACE masks/SIDs/GUIDs, and
+bounded diagnostics. It does not calculate effective permissions.
+
+```json
+{
+  "value": "01000480000000000000000000000000140000000200080000000000",
+  "encoding": "hex",
+  "max_aces": 32,
+  "max_chars": 12000
+}
+```
+
+This small example contains a present, empty DACL. The decoder distinguishes
+`absent`, `null`, `empty`, and `present` ACL states. `parse_status` is `complete`,
+`partial`, `invalid`, or `source_placeholder`; inspect `parse_complete` and
+`parse_errors` alongside the decoded fields. Unsupported ACE forms retain bounded
+raw evidence and explicit diagnostics rather than invented SID or mask semantics.
+Structural corruption clears decoded claims while retaining raw/header metadata.
+
+The decoded input is limited to 65,536 bytes. Hex permits an optional `0x` prefix;
+base64 is strict. Encodings are explicit: there is no byte-order guessing,
+implicit text conversion, or SDDL parser. `max_aces` limits emitted entries across
+both ACLs (0–256, default 32). The whole bounded structure is validated even when
+entries are omitted, and omission counts/limits remain visible. `max_chars`
+controls the complete description response; if it cannot fit, reduce `max_aces`
+or increase the budget. The server never silently clips a decoded ACE or its
+mask/SID.
+
+For a directory-service event, use `evtx_describe_security_descriptor` with a
+fresh source-bound reference from `evtx_search`:
+
+```json
+{
+  "evtx_path": "/evidence/Security.evtx",
+  "event_ref": "<reference from a 5136 query>",
+  "field": "EventData.AttributeValue",
+  "encoding": "hex"
+}
+```
+
+The response retains event/source provenance. If the source value is the literal
+`Malformed Security Descriptor`, it returns `source_placeholder` and preserves
+that text. There are no descriptor bytes to decode from that value, so no
+inferred SID is substituted. A valid synthetic binary fixture tests successful
+decoding separately from this real-evidence limitation. Exact supported layouts
+and links to Microsoft MS-DTYP sections are recorded in the decoder module.

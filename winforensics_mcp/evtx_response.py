@@ -70,6 +70,24 @@ EVTX_EXPORT_SCHEMA: dict[str, Any] = {
     },
 }
 
+SECURITY_DESCRIPTOR_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["parse_status", "parse_complete", "parse_errors", "payload_clipped",
+                 "serialized_chars", "returned_chars"],
+    "properties": {
+        "parse_status": {"type": "string", "enum": ["complete", "partial", "invalid", "source_placeholder"]},
+        "parse_complete": {"type": "boolean"},
+        "parse_errors": {"type": "array", "items": {"type": "object"}},
+        "owner": {"type": ["string", "null"]},
+        "group": {"type": ["string", "null"]},
+        "dacl": {"type": ["object", "null"]},
+        "sacl": {"type": ["object", "null"]},
+        "payload_clipped": {"const": False},
+        "serialized_chars": {"type": "integer", "minimum": 0},
+        "returned_chars": {"type": "integer", "minimum": 0},
+    },
+}
+
 
 def validate_budget(max_chars: int) -> None:
     if type(max_chars) is not int or not MIN_RESPONSE_CHARS <= max_chars <= MAX_RESPONSE_CHARS:
@@ -92,20 +110,36 @@ def evtx_error_response(message: str) -> CallToolResult:
 def _result(data: dict[str, Any], structured: bool) -> CallToolResult:
     if structured:
         if "events" in data:
-            label = "logon-ID matches" if data.get("result_kind") == "logon_correlation" else "EVTX events"
+            kind = data.get("result_kind")
+            if kind == "ntlm_summary":
+                label = "NTLM groups" if data.get("aggregate") else "NTLM events"
+            else:
+                label = "logon-ID matches" if kind == "logon_correlation" else "EVTX events"
             summary = f"Returned {data['returned']} {label}."
             if data["payload_clipped"]:
                 summary += " Response budget reached; follow next_cursor."
             elif data.get("next_cursor"):
                 summary += " Follow next_cursor for more events."
             if not data.get("total_matched_exact", True):
-                summary += " Match count is a lower bound; inspect scan diagnostics."
+                if kind == "ntlm_summary":
+                    # A prefix singleton can cease to be rare after more records
+                    # are scanned, so unusual_only totals are not lower bounds.
+                    summary += " Match count is inexact; inspect scan diagnostics."
+                else:
+                    summary += " Match count is a lower bound; inspect scan diagnostics."
         elif "exported_rows" in data:
             summary = f"Exported {data['exported_rows']} rows to JSONL; preview contains {data['preview_returned']} rows."
             if not data["export_complete"]:
                 summary += " Export is incomplete; inspect scan and row-limit diagnostics."
             if data["preview_clipped"]:
                 summary += " Response budget shortened only the preview."
+        elif "parse_status" in data:
+            summary = {
+                "complete": "Decoded security descriptor.",
+                "partial": "Partial security-descriptor description; inspect ACE limits and diagnostics.",
+                "invalid": "Invalid security descriptor; inspect parse_errors.",
+                "source_placeholder": "Source value contains a placeholder rather than descriptor bytes.",
+            }[data["parse_status"]]
         else:
             summary = "Full normalized EVTX event."
         return CallToolResult(
@@ -221,3 +255,16 @@ def evtx_export_response(data: dict[str, Any], *, max_chars: int = COMPACT_RESPO
         "Export metadata exceeds max_chars; increase max_chars or shorten query/path metadata. "
         "No export file was published."
     )
+
+
+def security_descriptor_response(data: dict[str, Any], *, max_chars: int = COMPACT_RESPONSE_CHARS) -> CallToolResult:
+    """Do not silently change a decoder's ACE projection or parse diagnostics."""
+    validate_budget(max_chars)
+    result_data = {**data, "payload_clipped": False, "serialized_chars": 0, "returned_chars": 0}
+    result = _measure(result_data, True, original=True)
+    if result_data["returned_chars"] > max_chars:
+        raise ValueError(
+            "Security-descriptor description exceeds max_chars; reduce max_aces or increase "
+            "max_chars. No decoded fields were silently shortened."
+        )
+    return result
