@@ -2103,7 +2103,7 @@ requires-dist = [
     { name = "libesedb-python", specifier = ">=20240420" },
     { name = "libfwsi-python", specifier = ">=20240417" },
     { name = "libscca-python", specifier = ">=20240427" },
-    { name = "mcp", specifier = ">=1.0.0" },
+    { name = "mcp", specifier = ">=1.25.0" },
     { name = "mft", specifier = ">=0.7.0" },
     { name = "paramiko", marker = "extra == 'remote'", specifier = ">=3.4.0" },
     { name = "pefile", specifier = ">=2023.2.7" },

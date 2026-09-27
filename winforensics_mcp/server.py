@@ -9,10 +9,17 @@ from typing import Any
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.types import Tool, TextContent, CallToolResult
+from jsonschema import validate as validate_json_schema
+
+from .evtx_response import (
+    COMPACT_RESPONSE_CHARS, EVTX_PAGE_SCHEMA, EVTX_DETAIL_SCHEMA,
+    evtx_query_response, evtx_detail_response, evtx_error_response, validate_budget,
+)
 
 from .parsers import (
     get_evtx_events,
+    get_evtx_event,
     list_evtx_files,
     get_evtx_stats,
     search_security_events,
@@ -111,6 +118,7 @@ from .config import (
     IMPORTANT_EVENT_IDS,
     FORENSIC_REGISTRY_KEYS,
     MAX_EVTX_RESULTS,
+    MAX_SCAN_EVENTS,
     MAX_REGISTRY_RESULTS,
     MAX_PREFETCH_RESULTS,
     MAX_AMCACHE_RESULTS,
@@ -290,6 +298,29 @@ def registry_query_response(data: dict[str, Any], max_chars: int = MAX_RESPONSE_
         page["response_size_limited"] = True
 
 
+def _evtx_query_properties() -> dict[str, Any]:
+    """Shared input controls for direct and named Security queries."""
+    return {
+        "compact": {"type": "boolean", "default": False,
+                    "description": "Compact rows with event references; selects structured output by default."},
+        "fields": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                   "items": {"type": "string", "minLength": 1, "maxLength": 256},
+                   "description": "System fields, dotted EventData/UserData paths, or unambiguous aliases."},
+        "output_format": {"type": "string", "enum": ["text", "structured"],
+                          "description": "Defaults to structured for compact queries, otherwise legacy JSON text."},
+        "timestamp_precision": {"type": "string", "enum": ["full", "both"], "default": "full",
+                                "description": "both adds timestamp_second in UTC without changing TimeCreated."},
+        "max_chars": {"type": "integer", "minimum": 1024, "maximum": MAX_RESPONSE_CHARS,
+                      "description": "MCP result JSON character budget, including metadata; default 12000 compact, otherwise 40000."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": MAX_EVTX_RESULTS},
+        "offset": {"type": "integer", "minimum": 0, "default": 0},
+        "cursor": {"type": "string", "minLength": 1, "maxLength": 4096,
+                   "description": "Continuation bound to the same source and query. Do not combine with offset."},
+        "max_scan": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": MAX_SCAN_EVENTS,
+                     "description": "Maximum source records examined. A capped result reports an inexact total."},
+    }
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available forensics tools"""
@@ -319,7 +350,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="evtx_search",
-            description="Search events from EVTX file. Filter by time, Event ID, keywords, provider. Supports pagination with offset.",
+            description="Search EVTX events by time, Event ID, keywords, or provider. Supports compact structured projection, whole-record budgets, and source-bound continuation cursors. File-record order is preserved.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -330,15 +361,14 @@ async def list_tools() -> list[Tool]:
                     "contains": {"type": "array", "items": {"type": "string"}},
                     "not_contains": {"type": "array", "items": {"type": "string"}},
                     "provider": {"type": "string"},
-                    "limit": {"type": "integer", "default": MAX_EVTX_RESULTS, "description": "Max results to return (default 50)"},
-                    "offset": {"type": "integer", "default": 0, "description": "Skip first N matches for pagination"},
+                    **_evtx_query_properties(),
                 },
                 "required": ["evtx_path"],
             },
         ),
         Tool(
             name="evtx_security_search",
-            description="Search for security events by type: logon, failed_logon, process_creation, etc. Supports pagination with offset.",
+            description="Search Security events by named type, with the same compact fields, response budgets, and continuation controls as evtx_search.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -350,11 +380,26 @@ async def list_tools() -> list[Tool]:
                                 "privilege_use", "log_cleared", "scheduled_task",
                                 "kerberos", "lateral_movement", "credential_access"],
                     },
-                    "limit": {"type": "integer", "default": MAX_EVTX_RESULTS, "description": "Max results to return (default 50)"},
-                    "offset": {"type": "integer", "default": 0, "description": "Skip first N matches for pagination"},
+                    **_evtx_query_properties(),
                 },
                 "required": ["evtx_path", "event_type"],
             },
+        ),
+        Tool(
+            name="evtx_get_event",
+            description="Retrieve a full normalized event using a source-bound event_ref from evtx_search. Never shortens evidence fields.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "evtx_path": {"type": "string"},
+                    "event_ref": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "max_chars": {"type": "integer", "minimum": 1024, "maximum": MAX_RESPONSE_CHARS,
+                                  "default": MAX_RESPONSE_CHARS},
+                },
+                "required": ["evtx_path", "event_ref"],
+                "additionalProperties": False,
+            },
+            outputSchema=EVTX_DETAIL_SCHEMA,
         ),
         Tool(
             name="evtx_attack_summary",
@@ -2205,17 +2250,22 @@ async def list_tools() -> list[Tool]:
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] | CallToolResult:
     """Handle tool calls"""
     try:
         result = await _execute_tool(name, arguments)
+        if isinstance(result, CallToolResult):
+            return result
         return [TextContent(type="text", text=result)]
     except Exception as e:
+        if name in {"evtx_search", "evtx_security_search", "evtx_get_event"}:
+            # Keep validation/read errors small; source data is never returned in a traceback.
+            return evtx_error_response(getattr(e, "message", str(e)))
         logger.exception(f"Error executing tool {name}")
         return [TextContent(type="text", text=json.dumps({"error": str(e)}))]
 
 
-async def _execute_tool(name: str, args: dict[str, Any]) -> str:
+async def _execute_tool(name: str, args: dict[str, Any]) -> str | CallToolResult:
     """Execute a tool and return result"""
     
     if name == "evtx_list_files":
@@ -2226,35 +2276,66 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str:
         result = get_evtx_stats(args["evtx_path"])
         return json_response(result)
     
-    elif name == "evtx_search":
-        start_time = end_time = None
-        if args.get("start_time"):
-            start_time = datetime.fromisoformat(args["start_time"].replace("Z", "+00:00"))
-        if args.get("end_time"):
-            end_time = datetime.fromisoformat(args["end_time"].replace("Z", "+00:00"))
+    elif name in {"evtx_search", "evtx_security_search"}:
+        controls = _evtx_query_properties()
+        validate_json_schema(args, {
+            "type": "object",
+            "required": ["evtx_path"],
+            "properties": {
+                **controls,
+                "evtx_path": {"type": "string"},
+                "event_type": {"type": "string"},
+                "event_ids": {"type": "array", "items": {"type": "integer"}},
+                "contains": {"type": "array", "items": {"type": "string"}},
+                "not_contains": {"type": "array", "items": {"type": "string"}},
+                "provider": {"type": "string"},
+                "start_time": {"type": "string"},
+                "end_time": {"type": "string"},
+            },
+        })
+        if "cursor" in args and "offset" in args:
+            raise ValueError("Supply cursor or offset, not both")
+        compact = args.get("compact", False)
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS if compact else MAX_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        output_format = args.get("output_format", "structured" if compact else "text")
+        options = {
+            "limit": args.get("limit", MAX_EVTX_RESULTS),
+            "offset": args.get("offset", 0),
+            "fields": args.get("fields"),
+            "compact": compact,
+            "timestamp_precision": args.get("timestamp_precision", "full"),
+            "cursor": args.get("cursor"),
+            "max_scan": args.get("max_scan", MAX_SCAN_EVENTS),
+        }
+        if name == "evtx_search":
+            start_time = end_time = None
+            if args.get("start_time"):
+                start_time = datetime.fromisoformat(args["start_time"].replace("Z", "+00:00"))
+            if args.get("end_time"):
+                end_time = datetime.fromisoformat(args["end_time"].replace("Z", "+00:00"))
+            result = get_evtx_events(
+                args["evtx_path"], start_time=start_time, end_time=end_time,
+                event_ids=args.get("event_ids"), contains=args.get("contains"),
+                not_contains=args.get("not_contains"), provider=args.get("provider"), **options,
+            )
+        else:
+            result = search_security_events(args["evtx_path"], args["event_type"], **options)
+        response = evtx_query_response(result, max_chars=max_chars, structured=output_format == "structured")
+        # Mixed legacy/structured tools cannot advertise a mandatory MCP outputSchema.
+        # Validate the documented structured page schema explicitly when selected.
+        if response.structuredContent is not None:
+            validate_json_schema(response.structuredContent, EVTX_PAGE_SCHEMA)
+        return response
 
-        result = get_evtx_events(
-            args["evtx_path"],
-            start_time=start_time,
-            end_time=end_time,
-            event_ids=args.get("event_ids"),
-            contains=args.get("contains"),
-            not_contains=args.get("not_contains"),
-            provider=args.get("provider"),
-            limit=args.get("limit", MAX_EVTX_RESULTS),
-            offset=args.get("offset", 0),
-        )
-        return json_response(result)
+    elif name == "evtx_get_event":
+        max_chars = args.get("max_chars", MAX_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        event = get_evtx_event(args["evtx_path"], args["event_ref"])
+        response = evtx_detail_response(event, max_chars=max_chars)
+        validate_json_schema(response.structuredContent, EVTX_DETAIL_SCHEMA)
+        return response
 
-    elif name == "evtx_security_search":
-        result = search_security_events(
-            args["evtx_path"],
-            args["event_type"],
-            limit=args.get("limit", MAX_EVTX_RESULTS),
-            offset=args.get("offset", 0),
-        )
-        return json_response(result)
-    
     elif name == "evtx_attack_summary":
         result = evtx_attack_summary(
             args["evtx_path"],

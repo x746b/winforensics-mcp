@@ -336,7 +336,8 @@ The `hunt_ioc` tool searches Prefetch, Amcache, SRUM, MFT, USN, Browser, EVTX, a
 |------|-------------|
 | `evtx_list_files` | List EVTX files in a directory |
 | `evtx_get_stats` | Get event counts, time range, Event ID distribution |
-| `evtx_search` | Search with filters (time, Event ID, keywords) |
+| `evtx_search` | Search with filters, compact field projection, response budgets, and stable continuation |
+| `evtx_get_event` | Retrieve a full normalized event using its source-bound reference |
 | `evtx_security_search` | Pre-built security event searches (logon, process creation, etc.) |
 | `evtx_attack_summary` | Compact TSV summary for rapid triage - one line per event, attack-relevant columns only |
 | `evtx_explain_event_id` | Get Event ID description |
@@ -428,3 +429,92 @@ Optional bundled IoC packs may use different licenses:
 - `winforensics_mcp/ioc_packs/impacket-iocs` contains material derived from [ThatTotallyRealMyth/Impacket-IoCs](https://github.com/ThatTotallyRealMyth/Impacket-IoCs) and is licensed under GPL-2.0. See `winforensics_mcp/ioc_packs/impacket-iocs/LICENSE`.
 
 Built for the DFIR community. No Windows required >)
+
+
+### Compact EVTX queries and reliable continuation
+
+`evtx_search` and `evtx_security_search` fit complete records within their response
+budget and calculate continuation from the rows actually returned. The default
+representation remains JSON text for existing callers. `compact: true` selects
+native MCP `structuredContent` with a short text summary; `output_format` can
+explicitly select `"structured"` or `"text"` in either mode. The collection is
+not duplicated in text when structured output is selected. MCP SDK 1.25.0 or
+newer is required.
+
+```json
+{
+  "evtx_path": "/evidence/Microsoft-Windows-NTLM%4Operational.evtx",
+  "compact": true,
+  "fields": ["EventID", "TimeCreated", "Computer", "ProcessName", "Username", "DomainName", "NtlmVersion", "NtlmUsageReason", "Status"],
+  "timestamp_precision": "both",
+  "limit": 100,
+  "max_chars": 12000
+}
+```
+
+Fields accept canonical paths such as `EventData.SubjectUserName` and
+`UserData.<path>`, system names such as `EventID` or `System.TimeCreated`, and
+unambiguous short aliases. Absent fields are omitted; ambiguous aliases require
+an explicit path. Each row includes `event_ref`. The original `TimeCreated` is
+preserved; `timestamp_precision: "both"` additionally returns `timestamp_second`
+in UTC as `YYYY-MM-DD HH:MM:SS`. Missing or invalid event timestamps yield null
+for this derived field. Time-filter bounds require a timezone and an ordered
+start/end range. Raw substring filters retain their existing semantics.
+
+Follow `next_cursor` with the same source, filters, projection, precision, and
+`max_scan`; change `limit` or `max_chars` as needed. Do not supply `offset` and
+`cursor` together. Legacy `next_offset` is also available. Cursors bind to the
+resolved source path, size, and nanosecond modification time; they reject a
+changed source or query. These references detect ordinary file changes, not
+forensic tampering that preserves file metadata. Preserve/hash source evidence
+separately. Results follow physical file-record order, which need not be time
+order. A compact page does not automatically prioritize rare events.
+
+Use `evtx_get_event` with `evtx_path` and `event_ref` to retrieve the complete
+normalized event, including its `EventRecordID`. This helper returns structured
+output and never silently shortens a field. A record that cannot fit produces a
+clear error; increase the budget or request fewer search fields. References are
+bound to the evidence source, not an authorization mechanism.
+
+| Field | Meaning |
+|---|---|
+| `returned` | Number of rows actually present in this response. |
+| `total_matched` | Matches found in the scanned source prefix; exact only when `total_matched_exact` is true. |
+| `scan_complete` | Parser reached end of source. Check `parse_errors` as well. |
+| `scan_limit_hit` | Scan stopped at `max_scan` with additional source records remaining. |
+| `scanned_records`, `parse_errors` | Examined record slots and parser failures; malformed records are not silently treated as absent evidence. |
+| `total_matched_exact` | Source scan finished without parser failures. |
+| `result_set_complete` | Requested page reached the matching stream's end before response budgeting, with a complete error-free scan. |
+| `payload_clipped` | Response budget omitted whole rows from the requested page. Follow continuation to retrieve them. |
+| `truncated` | Compatibility flag for more page rows, a scan cap, or response-budget clipping; use explicit diagnostics for completeness. |
+| `serialized_chars` | Size of the original requested MCP result before whole-row budget fitting. |
+| `returned_chars` | Size of the actual MCP result including its short summary and metadata. |
+| `next_cursor`, `next_offset` | Continuation immediately after the last emitted match, or null when this scan has no more matches. |
+
+The character convention is
+`len(result.model_dump_json(by_alias=True, exclude_none=True))` on the MCP
+`CallToolResult`: Unicode characters in compact JSON, including escaping,
+content, and metadata, excluding the outer JSON-RPC request ID/envelope. It is
+not a token count or UTF-8 byte count. `max_chars` accepts 1,024–40,000; the default
+is 12,000 for compact calls and 40,000 otherwise. Errors are brief and do not
+return partial records. The server cannot detect downstream display clipping.
+
+To treat a response as exhaustive, require an exact total, a complete result
+set, and `payload_clipped: false`. A clipped final page may have
+`result_set_complete: true`: that describes the requested page before budgeting,
+not delivery of all its rows. A capped scan can end with null continuation while
+its total remains inexact; restart with a larger `max_scan` (up to 1,000,000 through
+the MCP interface). Page cursors do not silently increase the scan scope. Page
+`limit` is 1–1,000. Full-event references also reject record ordinals beyond the
+one-million-record bound.
+
+The mixed text/structured search tools document and validate their structured
+page schema in `winforensics_mcp.evtx_response.EVTX_PAGE_SCHEMA`. They do not
+advertise a mandatory MCP `outputSchema`, because legacy text calls deliberately
+have no structured payload. `evtx_get_event` advertises its structured output
+schema normally. Other tool result formats are unchanged.
+
+Holmes artifact integration tests are opt-in: set `WINFORENSICS_HOLMES_ROOT` to
+the external reproduction directory containing `borrowed-name/` and
+`last-light/`, then run the EVTX tests. No CTF archives or evidence exports are
+included in the repository.
