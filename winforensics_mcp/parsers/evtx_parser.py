@@ -60,7 +60,8 @@ _evtx_cache: OrderedDict[tuple, _EvtxCacheEntry] = OrderedDict()
 
 def _cache_key(evtx_path: Path) -> tuple:
     stat = evtx_path.stat()
-    return (str(evtx_path.resolve()), stat.st_size, stat.st_mtime_ns)
+    return (str(evtx_path.resolve()), stat.st_size, stat.st_mtime_ns,
+            stat.st_dev, stat.st_ino, stat.st_ctime_ns)
 
 
 def _digest(value: Any) -> str:
@@ -193,7 +194,7 @@ def check_evtx_available() -> None:
 
 def parse_evtx_timestamp(timestamp_str: str) -> Optional[datetime]:
     """Parse Windows Event Log timestamp to datetime"""
-    if not timestamp_str:
+    if not isinstance(timestamp_str, str) or not timestamp_str:
         return None
 
     # Handle various timestamp formats
@@ -454,9 +455,9 @@ def extract_event_data_json(event_dict: dict) -> dict[str, Any]:
         for k, v in event_data.items():
             if k.startswith("#") or k.startswith("@"):
                 continue
-            if v is None:
-                v = ""
-            result["EventData"][k] = str(v) if not isinstance(v, str) else v
+            # Retain explicit JSON null so predicates distinguish it from empty
+            # strings and absent attributes. Other scalar normalization is legacy.
+            result["EventData"][k] = str(v) if v is not None and not isinstance(v, str) else v
 
     # UserData
     user_data = event.get("UserData", {})
@@ -468,7 +469,8 @@ def extract_event_data_json(event_dict: dict) -> dict[str, Any]:
     return result
 
 
-def _filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider):
+def _filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider,
+                      diagnostics=None, computer=None):
     ids = set(event_ids) if event_ids else None
     positive = [re.compile(re.escape(t), re.IGNORECASE) for t in contains or []]
     negative = [re.compile(re.escape(t), re.IGNORECASE) for t in not_contains or []]
@@ -477,13 +479,20 @@ def _filtered_indices(cached, start_time, end_time, event_ids, contains, not_con
             continue
         if provider and event["Provider"] != provider:
             continue
-        if start_time or end_time:
-            when = parse_evtx_timestamp(event["TimeCreated"])
-            if when is None or (start_time and when < start_time) or (end_time and when > end_time):
-                continue
+        if computer is not None and (not isinstance(event.get("Computer"), str) or
+                                     event["Computer"].casefold() != computer.casefold()):
+            continue
         raw = cached.raw_strings[i]
         if any(not p.search(raw) for p in positive) or any(p.search(raw) for p in negative):
             continue
+        if start_time or end_time:
+            when = parse_evtx_timestamp(event.get("TimeCreated"))
+            if when is None:
+                if diagnostics is not None:
+                    diagnostics["time_filter_errors"] = diagnostics.get("time_filter_errors", 0) + 1
+                continue
+            if (start_time and when < start_time) or (end_time and when > end_time):
+                continue
         yield i
 
 
@@ -599,6 +608,125 @@ def _validate_times(start_time, end_time):
     return normalized
 
 
+class _PreparedEvtxQuery:
+    """A scanned, filtered scope whose rows are projected only when consumed."""
+
+    def __init__(self, path, source, cached, matched, projection, precision, metadata):
+        self.path, self.source, self.cached = path, source, cached
+        self.matched, self.projection, self.precision = matched, projection, precision
+        self.metadata = metadata
+
+    def rows(self, offset=0, limit=None):
+        end = None if limit is None else offset + limit
+        if _cache_key(self.path) != self.source:
+            raise ValueError("EVTX source changed before query consumption; retry the query")
+        for i in self.matched[offset:end]:
+            event = copy.deepcopy(self.cached.events[i])
+            event["event_ref"] = _event_ref(self.source, self.cached.ordinals[i])
+            if self.precision == "both":
+                when = parse_evtx_timestamp(event.get("TimeCreated"))
+                event["timestamp_second"] = when.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if when else None
+            if self.projection is not None:
+                event["_raw_xml"] = self.cached.raw_strings[i]
+                projected = {}
+                for field, canonical in self.projection:
+                    value = _field_value(event, canonical)
+                    if value is not _MISSING:
+                        projected[field] = value
+                projected["event_ref"] = event["event_ref"]
+                if self.precision == "both":
+                    projected["timestamp_second"] = event["timestamp_second"]
+                event = projected
+            yield event
+        if _cache_key(self.path) != self.source:
+            raise ValueError("EVTX source changed during query; retry the query")
+
+
+def _prepare_evtx_query(
+    evtx_path: str | Path,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
+    event_ids: Optional[Sequence[int]] = None,
+    contains: Optional[Sequence[str]] = None,
+    not_contains: Optional[Sequence[str]] = None,
+    provider: Optional[str] = None,
+    fields: Optional[Sequence[str]] = None,
+    compact: bool = False,
+    timestamp_precision: str = "full",
+    max_scan: int = MAX_SCAN_EVENTS,
+    where: Optional[dict[str, dict[str, Any]]] = None,
+    where_case_sensitive: bool = True,
+):
+    from .evtx_predicates import compile_where, validate_where
+
+    validate_where(where, where_case_sensitive)
+    check_evtx_available()
+    _validate_integer(max_scan, "max_scan", 1)
+    if type(compact) is not bool:
+        raise ValueError("compact must be a boolean")
+    if timestamp_precision not in ("full", "both"):
+        raise ValueError("timestamp_precision must be 'full' or 'both'")
+    start_time, end_time = _validate_times(start_time, end_time)
+    path = Path(evtx_path)
+    source = _cache_key(path)
+    query_ref = _digest({"source": source, "start": start_time.isoformat() if start_time else None,
+                         "end": end_time.isoformat() if end_time else None,
+                         "ids": sorted(set(event_ids)) if event_ids else None,
+                         "contains": sorted(set(contains)) if contains else None,
+                         "not_contains": sorted(set(not_contains)) if not_contains else None,
+                         "provider": provider, "fields": fields, "compact": compact,
+                         "precision": timestamp_precision, "order": "file-record-v1", "max_scan": max_scan,
+                         "where": where or {}, "where_case_sensitive": where_case_sensitive})
+    cached = _get_cached(path, max_scan)
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during scan; retry the query")
+    projection = _resolve_fields(fields, cached, compact)
+    predicate = compile_where(where, where_case_sensitive, cached)
+    diagnostics = {"time_filter_errors": 0}
+    matched = [i for i in _filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider, diagnostics)
+               if predicate(cached.events[i])]
+    metadata = {
+        "total_matched": len(matched), "query_ref": query_ref,
+        "source": {"path": source[0], "size_bytes": source[1], "mtime_ns": source[2]},
+        "scan_complete": cached.scan_complete,
+        "scan_limit_hit": not cached.scan_complete and cached.scanned_records == max_scan,
+        "scanned_records": cached.scanned_records, "parse_errors": cached.parse_errors,
+        "time_filter_errors": diagnostics["time_filter_errors"],
+        "total_matched_exact": cached.scan_complete and cached.parse_errors == 0 and diagnostics["time_filter_errors"] == 0,
+        "result_set_complete": cached.scan_complete and cached.parse_errors == 0 and diagnostics["time_filter_errors"] == 0,
+    }
+    if _cache_key(path) != source:
+        raise ValueError("EVTX source changed during query; retry the query")
+    return _PreparedEvtxQuery(path, source, cached, matched, projection, timestamp_precision, metadata)
+
+
+def prepare_evtx_query(
+    evtx_path: str | Path,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
+    event_ids: Optional[Sequence[int]] = None,
+    contains: Optional[Sequence[str]] = None,
+    not_contains: Optional[Sequence[str]] = None,
+    provider: Optional[str] = None,
+    fields: Optional[Sequence[str]] = None,
+    compact: bool = False,
+    timestamp_precision: str = "full",
+    max_scan: int = MAX_SCAN_EVENTS,
+    where: Optional[dict[str, dict[str, Any]]] = None,
+    where_case_sensitive: bool = True,
+):
+    """Return scope metadata and a lazy projected iterator after one filter pass.
+
+    result_set_complete describes the prepared scope, not whether a caller has
+    consumed every row. Callers must track their own output/export caps.
+    """
+    prepared = _prepare_evtx_query(
+        evtx_path, start_time, end_time, event_ids, contains, not_contains, provider,
+        fields, compact, timestamp_precision, max_scan, where, where_case_sensitive,
+    )
+    return dict(prepared.metadata), prepared.rows()
+
+
 def get_evtx_events(
     evtx_path: str | Path,
     start_time: Optional[datetime] = None,
@@ -614,6 +742,8 @@ def get_evtx_events(
     timestamp_precision: str = "full",
     cursor: Optional[str] = None,
     max_scan: int = MAX_SCAN_EVENTS,
+    where: Optional[dict[str, dict[str, Any]]] = None,
+    where_case_sensitive: bool = True,
 ) -> dict[str, Any]:
     """Query a bounded scan in file-record order, preserving original timestamps.
 
@@ -625,70 +755,40 @@ def get_evtx_events(
     only after EOF with no parser errors. A scan cap requires a new query with
     a larger max_scan; page continuations traverse only the current scan scope.
     """
-    check_evtx_available()
     _validate_integer(limit, "limit", 1)
     _validate_integer(offset, "offset", 0)
-    _validate_integer(max_scan, "max_scan", 1)
-    if type(compact) is not bool:
-        raise ValueError("compact must be a boolean")
-    if timestamp_precision not in ("full", "both"):
-        raise ValueError("timestamp_precision must be 'full' or 'both'")
-    start_time, end_time = _validate_times(start_time, end_time)
-    path = Path(evtx_path)
-    source = _cache_key(path)
-    query_ref = _digest({"source": source, "start": start_time.isoformat() if start_time else None,
-                         "end": end_time.isoformat() if end_time else None,
-                         "ids": sorted(set(event_ids)) if event_ids else None,
-                         "contains": sorted(set(contains)) if contains else None,
-                         "not_contains": sorted(set(not_contains)) if not_contains else None,
-                         "provider": provider, "fields": fields, "compact": compact,
-                         "precision": timestamp_precision, "order": "file-record-v1", "max_scan": max_scan})
-    if cursor is not None:
-        decoded = _decode_token(cursor, "cursor")
-        if set(decoded) != {"v", "q", "o"} or decoded["q"] != query_ref:
-            raise ValueError("Cursor source or query changed; restart without a cursor")
-        _validate_integer(decoded["o"], "cursor offset", 0)
-        if offset not in (0, decoded["o"]):
-            raise ValueError("offset conflicts with cursor")
-        offset = decoded["o"]
-    cached = _get_cached(path, max_scan)
-    if _cache_key(path) != source:
-        raise ValueError("EVTX source changed during scan; retry the query")
-    projection = _resolve_fields(fields, cached, compact)
-    matched = list(_filtered_indices(cached, start_time, end_time, event_ids, contains, not_contains, provider))
-    results = []
-    for i in matched[offset:offset + limit]:
-        event = copy.deepcopy(cached.events[i])
-        event["event_ref"] = _event_ref(source, cached.ordinals[i])
-        if timestamp_precision == "both":
-            when = parse_evtx_timestamp(event.get("TimeCreated"))
-            event["timestamp_second"] = when.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if when else None
-        if projection is not None:
-            event["_raw_xml"] = cached.raw_strings[i]
-            projected = {}
-            for field, canonical in projection:
-                value = _field_value(event, canonical)
-                if value is not _MISSING:
-                    projected[field] = value
-            projected["event_ref"] = event["event_ref"]
-            if timestamp_precision == "both":
-                projected["timestamp_second"] = event["timestamp_second"]
-            event = projected
-        results.append(event)
-    if _cache_key(path) != source:
-        raise ValueError("EVTX source changed during query; retry the query")
-    more = offset + len(results) < len(matched)
+    prepared = _prepare_evtx_query(
+        evtx_path, start_time, end_time, event_ids, contains, not_contains, provider,
+        fields, compact, timestamp_precision, max_scan, where, where_case_sensitive,
+    )
+    query_ref = prepared.metadata["query_ref"]
+    offset = _cursor_offset(cursor, query_ref, offset)
+    results = list(prepared.rows(offset, limit))
+    return _page_metadata(prepared.metadata, results, offset, limit)
+
+
+def _cursor_offset(cursor, query_ref, offset):
+    if cursor is None:
+        return offset
+    decoded = _decode_token(cursor, "cursor")
+    if set(decoded) != {"v", "q", "o"} or decoded["q"] != query_ref:
+        raise ValueError("Cursor source or query changed; restart without a cursor")
+    _validate_integer(decoded["o"], "cursor offset", 0)
+    if offset not in (0, decoded["o"]):
+        raise ValueError("offset conflicts with cursor")
+    return decoded["o"]
+
+
+def _page_metadata(metadata, results, offset, limit):
+    more = offset + len(results) < metadata["total_matched"]
     next_offset = offset + len(results) if more else None
     return {
-        "events": results, "total_matched": len(matched), "returned": len(results),
-        "offset": offset, "limit": limit, "truncated": more or not cached.scan_complete,
+        **metadata, "events": results, "returned": len(results),
+        "offset": offset, "limit": limit,
+        "truncated": more or not metadata["scan_complete"],
         "next_offset": next_offset,
-        "next_cursor": make_evtx_cursor(query_ref, next_offset) if next_offset is not None else None,
-        "query_ref": query_ref, "scan_complete": cached.scan_complete,
-        "scan_limit_hit": not cached.scan_complete and cached.scanned_records == max_scan,
-        "scanned_records": cached.scanned_records, "parse_errors": cached.parse_errors,
-        "total_matched_exact": cached.scan_complete and cached.parse_errors == 0,
-        "result_set_complete": cached.scan_complete and cached.parse_errors == 0 and not more,
+        "next_cursor": make_evtx_cursor(metadata["query_ref"], next_offset) if next_offset is not None else None,
+        "result_set_complete": metadata["total_matched_exact"] and not more,
     }
 
 
@@ -711,7 +811,7 @@ def get_evtx_event(evtx_path: str | Path, event_ref: str, include_raw: bool = Fa
         raise ValueError("event_ref record exceeds the detail lookup limit of 1000000")
     # Prefer an existing scan; on a cache miss, stop at the referenced record.
     cached = next((entry for key, entry in reversed(_evtx_cache.items())
-                   if key[:3] == source and key[-1] == EVTX_RUST_AVAILABLE
+                   if key[:-2] == source and key[-1] == EVTX_RUST_AVAILABLE
                    and ordinal in entry.ordinals), None)
     if cached is None:
         cached = _get_cached(path, ordinal)
@@ -842,6 +942,8 @@ def search_security_events(
     timestamp_precision: str = "full",
     cursor: Optional[str] = None,
     max_scan: int = MAX_SCAN_EVENTS,
+    where: Optional[dict[str, dict[str, Any]]] = None,
+    where_case_sensitive: bool = True,
 ) -> dict[str, Any]:
     """
     Search for specific security event types.
@@ -890,6 +992,7 @@ def search_security_events(
     return get_evtx_events(
         evtx_path, event_ids=event_ids, limit=limit, offset=offset, fields=fields,
         compact=compact, timestamp_precision=timestamp_precision, cursor=cursor, max_scan=max_scan,
+        where=where, where_case_sensitive=where_case_sensitive,
     )
 
 
@@ -947,7 +1050,7 @@ def evtx_attack_summary(
             "header": "Timestamp\tTaskName\tAction\tEventID",
             "fields": lambda ed: (
                 ed.get("TaskName", "?"),
-                ed.get("TaskContent", ed.get("Data_0", "?"))[:120],
+                (ed.get("TaskContent") or ed.get("Data_0") or "")[:120],
             ),
             "include_event_id": True,
         },

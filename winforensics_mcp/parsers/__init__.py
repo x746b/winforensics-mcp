@@ -2,6 +2,7 @@ from .windows_search_parser import parse_windows_search
 
 from .evtx_parser import (
     get_evtx_events,
+    prepare_evtx_query,
     get_evtx_event,
     make_evtx_cursor,
     list_evtx_files,
@@ -12,6 +13,8 @@ from .evtx_parser import (
     iter_evtx_events,
     EVTX_AVAILABLE,
 )
+
+from .evtx_correlation import correlate_evtx_logon_id
 
 from .registry_parser import (
     get_registry_key,
@@ -166,6 +169,8 @@ __all__ = [
     "parse_windows_search",
     # EVTX
     "get_evtx_events",
+    "prepare_evtx_query",
+    "correlate_evtx_logon_id",
     "get_evtx_event",
     "make_evtx_cursor",
     "list_evtx_files",
