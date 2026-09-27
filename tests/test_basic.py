@@ -13,7 +13,7 @@ class TestVersionAndMetadata:
 
     def test_version(self):
         from winforensics_mcp import __version__
-        assert __version__ == "1.4.2"
+        assert __version__ == "1.5.0"
 
     def test_author(self):
         from winforensics_mcp import __author__
@@ -226,6 +226,11 @@ class TestServerImports:
     def test_server_imports(self):
         from winforensics_mcp.server import server, list_tools
         assert server is not None
+
+    def test_server_advertises_package_version(self):
+        from winforensics_mcp import __version__
+        from winforensics_mcp.server import server
+        assert server.create_initialization_options().server_version == __version__
 
 
 class TestEventIdDescriptions:

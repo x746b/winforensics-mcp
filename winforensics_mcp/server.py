@@ -12,6 +12,8 @@ from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent, CallToolResult
 from jsonschema import validate as validate_json_schema
 
+from . import __version__
+
 from .evtx_response import (
     COMPACT_RESPONSE_CHARS, EVTX_PAGE_SCHEMA, EVTX_DETAIL_SCHEMA, EVTX_EXPORT_SCHEMA,
     SECURITY_DESCRIPTOR_SCHEMA, security_descriptor_response,
@@ -137,7 +139,7 @@ from .config import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("winforensics-mcp")
 
-server = Server("winforensics-mcp")
+server = Server("winforensics-mcp", version=__version__)
 
 
 def _truncate_array(arr: list, keep: int = TRUNCATE_KEEP_ITEMS) -> tuple[list, int]:
