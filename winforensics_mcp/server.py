@@ -18,6 +18,10 @@ from .evtx_response import (
     evtx_query_response, evtx_detail_response, evtx_export_response, evtx_error_response, validate_budget,
 )
 
+from .ntds_response import (
+    NTDS_OBJECT_SCHEMA, NTDS_DOMAIN_SCHEMA, NTDS_TRUST_SCHEMA, ntds_response,
+)
+
 from .parsers import (
     get_evtx_events,
     get_evtx_event,
@@ -443,10 +447,66 @@ def _security_descriptor_schema(*, from_event: bool) -> dict[str, Any]:
             "properties": properties, "required": required}
 
 
+def _ntds_schema(kind: str) -> dict[str, Any]:
+    properties = {
+        "ntds_path": {"type": "string", "minLength": 1},
+        "domain_dn": {"type": "string", "minLength": 1, "maxLength": 2048,
+                      "description": "Optional exact, case-insensitive domain DN scope."},
+        "max_scan": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": 100000,
+                     "description": "Maximum datatable records examined. Caps or schema uncertainty prevent complete-result claims."},
+        "diagnostic_limit": {"type": "integer", "minimum": 0, "maximum": 100, "default": 10},
+        "max_chars": {"type": "integer", "minimum": 1024, "maximum": MAX_RESPONSE_CHARS,
+                      "default": COMPACT_RESPONSE_CHARS},
+    }
+    required = ["ntds_path"]
+    if kind in ("object", "sid"):
+        properties["sam_account_name"] = {
+            "type": "string", "minLength": 1, "maxLength": 256,
+            "description": "Required exact case-insensitive SAM account selector; no wildcard or account-list mode.",
+        }
+        required.append("sam_account_name")
+        if kind == "object":
+            properties["fields"] = {
+                "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
+                "items": {"type": "string", "enum": [
+                    "dnt", "dn", "name", "sam_account_name", "object_sid", "object_classes", "deleted", "recycled",
+                ]},
+                "description": "Allowlisted metadata projection. Credential attributes are not exposed.",
+            }
+    if kind == "trusts":
+        properties.update({
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 40},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
+            "cursor": {"type": "string", "minLength": 1, "maxLength": 4096},
+        })
+    return {"type": "object", "additionalProperties": False,
+            "properties": properties, "required": required}
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available forensics tools"""
     tools = [
+        Tool(
+            name="ntds_get_object_by_sam",
+            description="Read allowlisted offline NTDS metadata for one exact SAM name. Retained deleted/recycled matches are flagged; duplicate matches are explicit. Does not decrypt credentials or require SYSTEM.",
+            inputSchema=_ntds_schema("object"), outputSchema=NTDS_OBJECT_SCHEMA,
+        ),
+        Tool(
+            name="ntds_get_object_sid",
+            description="Resolve an exact SAM selector to offline NTDS SID metadata. Reports not-found, ambiguity, and incomplete evidence explicitly; never selects an arbitrary duplicate.",
+            inputSchema=_ntds_schema("sid"), outputSchema=NTDS_OBJECT_SCHEMA,
+        ),
+        Tool(
+            name="ntds_get_domain_info",
+            description="Read domain metadata and evidence-backed forest-root identification from offline NTDS. Local-domain attribution retains relationship/liveness uncertainty; no SID-prefix guessing or credential extraction.",
+            inputSchema=_ntds_schema("domain"), outputSchema=NTDS_DOMAIN_SCHEMA,
+        ),
+        Tool(
+            name="ntds_get_trusts",
+            description="Read paginated offline trusted-domain metadata: partner, SID, direction/type/attributes, and provenance. Excludes trust authentication secrets; never replays logs or repairs the database.",
+            inputSchema=_ntds_schema("trusts"), outputSchema=NTDS_TRUST_SCHEMA,
+        ),
         Tool(
             name="evtx_list_files",
             description="List all EVTX (Windows Event Log) files in a directory.",
@@ -2410,7 +2470,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] |
             return result
         return [TextContent(type="text", text=result)]
     except Exception as e:
-        if name in {"evtx_search", "evtx_security_search", "evtx_get_event", "evtx_correlate_logon_id", "evtx_export", "evtx_ntlm_operational_summary", "security_descriptor_decode", "evtx_describe_security_descriptor"}:
+        if name in {"evtx_search", "evtx_security_search", "evtx_get_event", "evtx_correlate_logon_id", "evtx_export", "evtx_ntlm_operational_summary", "security_descriptor_decode", "evtx_describe_security_descriptor", "ntds_get_object_by_sam", "ntds_get_object_sid", "ntds_get_domain_info", "ntds_get_trusts"}:
             # Keep validation/read errors small; source data is never returned in a traceback.
             return evtx_error_response(getattr(e, "message", str(e)))
         logger.exception(f"Error executing tool {name}")
@@ -2420,6 +2480,40 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] |
 async def _execute_tool(name: str, args: dict[str, Any]) -> str | CallToolResult:
     """Execute a tool and return result"""
     
+    if name in {"ntds_get_object_by_sam", "ntds_get_object_sid", "ntds_get_domain_info", "ntds_get_trusts"}:
+        from .parsers import ntds_parser
+
+        kinds = {"ntds_get_object_by_sam": "object", "ntds_get_object_sid": "sid",
+                 "ntds_get_domain_info": "domain", "ntds_get_trusts": "trusts"}
+        kind = kinds[name]
+        validate_json_schema(args, _ntds_schema(kind))
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        options = {"domain_dn": args.get("domain_dn"), "max_scan": args.get("max_scan", 100000),
+                   "diagnostic_limit": args.get("diagnostic_limit", 10)}
+        if kind == "object":
+            data = ntds_parser.ntds_get_object_by_sam(
+                args["ntds_path"], args["sam_account_name"], fields=args.get("fields"), **options,
+            )
+            output_schema = NTDS_OBJECT_SCHEMA
+        elif kind == "sid":
+            data = ntds_parser.ntds_get_object_sid(args["ntds_path"], args["sam_account_name"], **options)
+            output_schema = NTDS_OBJECT_SCHEMA
+        elif kind == "domain":
+            data = ntds_parser.ntds_get_domain_info(args["ntds_path"], **options)
+            output_schema = NTDS_DOMAIN_SCHEMA
+        else:
+            if "cursor" in args and "offset" in args:
+                raise ValueError("Supply cursor or offset, not both")
+            data = ntds_parser.ntds_get_trusts(
+                args["ntds_path"], limit=args.get("limit", 40), offset=args.get("offset", 0),
+                cursor=args.get("cursor"), **options,
+            )
+            output_schema = NTDS_TRUST_SCHEMA
+        response = ntds_response(data, max_chars=max_chars)
+        validate_json_schema(response.structuredContent, output_schema)
+        return response
+
     if name == "evtx_list_files":
         result = list_evtx_files(args["directory"], recursive=args.get("recursive", True))
         return json_response(result)

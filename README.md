@@ -19,6 +19,7 @@
 | Category | Capabilities |
 |----------|--------------|
 | **EVTX Logs** | Parse Windows Event Logs with filtering, search, and pre-built security queries |
+| **Offline NTDS** | Query exact SAM accounts, domain SIDs, and trust metadata without credential decryption |
 | **Registry** | Analyze SAM, SYSTEM, SOFTWARE, SECURITY, and NTUSER.DAT; paginated queries, normalized FILETIMEs, and USBSTOR/WPD correlation |
 | **Remote Collection** | Collect artifacts via WinRM (password or pass-the-hash) |
 
@@ -329,6 +330,15 @@ The `hunt_ioc` tool searches Prefetch, Amcache, SRUM, MFT, USN, Browser, EVTX, a
 | `user_parse_lnk_files` | Parse Windows shortcuts for target paths |
 | `user_parse_shellbags` | Parse ShellBags (UsrClass.dat + NTUSER.DAT) for folder navigation, network shares and archive browsing |
 | `windows_search_parse` | Parse an explicit `Windows.edb` with SIDR; filter and paginate file, internet, activity, and indexed-content records |
+
+### Offline Active Directory
+
+| Tool | Description |
+|------|-------------|
+| `ntds_get_object_by_sam` | Read allowlisted metadata for an exact offline SAM account selector |
+| `ntds_get_object_sid` | Return SID metadata with explicit ambiguity/completeness status |
+| `ntds_get_domain_info` | Read domain metadata and evidence-backed forest-root attribution |
+| `ntds_get_trusts` | Read paginated trust metadata without authentication secrets |
 
 ### Event Logs
 
@@ -753,3 +763,84 @@ that text. There are no descriptor bytes to decode from that value, so no
 inferred SID is substituted. A valid synthetic binary fixture tests successful
 decoding separately from this real-evidence limitation. Exact supported layouts
 and links to Microsoft MS-DTYP sections are recorded in the decoder module.
+
+### Bounded offline NTDS metadata
+
+The offline directory tools read `ntds.dit` through the existing `pyesedb`
+backend. They decode allowlisted metadata; they do not decrypt credentials,
+require SYSTEM, replay transaction logs, or repair the input database.
+
+```json
+{
+  "ntds_path": "/evidence/ntds.dit",
+  "sam_account_name": "svc_bkup$",
+  "fields": ["dn", "sam_account_name", "object_sid"],
+  "max_chars": 12000
+}
+```
+
+Use this with `ntds_get_object_by_sam`. The selector is an exact,
+case-insensitive SAM name, not a wildcard/listing operation.
+`ntds_get_object_sid` uses the same selector and returns a fixed SID metadata
+projection. Optional `domain_dn` scopes an account query to an exact domain DN.
+Allowed account fields are `dnt`, `dn`, `name`, `sam_account_name`, `object_sid`,
+`object_classes`, `deleted`, and `recycled`; credential attributes are rejected.
+
+The result distinguishes `found`, `not_found`, `ambiguous`, and `incomplete`.
+Retained deleted/recycled account records remain visible with flags. Duplicate
+names are not resolved by arbitrarily choosing the first record or preferring a
+live record. `matched_count`, `match_count_exact`, `returned`, and
+`candidates_truncated` explain a bounded candidate list. A capped, dirty, or
+uncertain scan cannot establish a unique match or definitive absence.
+
+`ntds_get_domain_info` returns domain records and separate forest-root/local-domain
+attribution with provenance. Its optional `domain_dn` filters the domain list;
+it does not change the forest-root identity. Naming-context, configuration, and
+cross-reference relationships provide evidence for attribution. A domain SID
+prefix alone is never used to guess the forest root. Multiple domain objects can
+exist in a database, so their presence alone does not establish which domain the
+local DSA serves. Unproven link liveness remains an explicit candidate/unknown
+state rather than a current-local-domain claim.
+
+```json
+{
+  "ntds_path": "/evidence/ntds.dit",
+  "domain_dn": "DC=core,DC=diogenes,DC=htb"
+}
+```
+
+Use this with `ntds_get_domain_info` or `ntds_get_trusts`. Trust metadata includes
+its source domain, partner, flat name, security identifier, direction, type,
+attributes, and retained-object flags. Trust authentication values are not
+exposed. Trust records support `limit` (1–1,000), `offset` or `cursor`, and
+whole-record response budgeting. Follow `next_cursor` with the same query and
+source; do not combine it with `offset`.
+
+Every response records scan/schema/database diagnostics and source identity.
+`max_scan` bounds datatable inspection (1–1,000,000; default 100,000).
+`diagnostic_limit` bounds displayed diagnostics (0–100; default 10); suppressing
+the diagnostic list does not turn an incomplete result into a complete one.
+`database_clean`, `schema_complete`, `scan_complete`, and exact-count indicators
+must be considered alongside `results_complete`. A clean-shutdown header is not
+a guarantee of absence of corruption or proof of evidence authenticity. Absence
+and completeness statements apply to this file’s readable logical records;
+the tools do not carve unallocated pages or establish forest-wide replication
+completeness.
+
+All four tools return native structured results with a short summary. The default
+`max_chars` is 12,000 (1,024–40,000 allowed), measured using the same MCP result
+JSON convention as EVTX. Account/domain results are never silently shortened:
+reduce account `fields`, narrow `domain_dn`, or increase the budget if necessary.
+Trust pages can omit only complete rows to fit, updating `returned`,
+`next_offset`, `next_cursor`, `results_complete`, and `payload_clipped` together.
+A single oversized trust row returns an explicit error without skipping it.
+
+The backend resolves the database schema and validates standard metadata
+attribute mappings before decoding them. NTDS SID storage differs from normal
+Windows SID packet encoding: the final subauthority is stored in big-endian
+order while preceding subauthorities remain little-endian. The reader handles
+that format explicitly; source references and regression tests document the
+layout. No secret-bearing columns are decoded to answer metadata queries.
+
+Account Kerberos-key extraction is a separate capability and is not implemented
+by these metadata tools.
