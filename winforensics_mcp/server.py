@@ -13,8 +13,8 @@ from mcp.types import Tool, TextContent, CallToolResult
 from jsonschema import validate as validate_json_schema
 
 from .evtx_response import (
-    COMPACT_RESPONSE_CHARS, EVTX_PAGE_SCHEMA, EVTX_DETAIL_SCHEMA,
-    evtx_query_response, evtx_detail_response, evtx_error_response, validate_budget,
+    COMPACT_RESPONSE_CHARS, EVTX_PAGE_SCHEMA, EVTX_DETAIL_SCHEMA, EVTX_EXPORT_SCHEMA,
+    evtx_query_response, evtx_detail_response, evtx_export_response, evtx_error_response, validate_budget,
 )
 
 from .parsers import (
@@ -298,9 +298,30 @@ def registry_query_response(data: dict[str, Any], max_chars: int = MAX_RESPONSE_
         page["response_size_limited"] = True
 
 
+def _evtx_where_schema() -> dict[str, Any]:
+    scalar = {"type": ["string", "number", "boolean", "null"]}
+    ordering = {"type": ["number", "string"]}
+    return {
+        "type": "object", "maxProperties": 64,
+        "propertyNames": {"type": "string", "minLength": 1, "maxLength": 256},
+        "additionalProperties": {
+            "type": "object", "minProperties": 1, "additionalProperties": False,
+            "properties": {
+                "eq": scalar, "neq": scalar,
+                "in": {"type": "array", "minItems": 1, "maxItems": 1000, "items": scalar},
+                "exists": {"type": "boolean"},
+                "gt": ordering, "gte": ordering, "lt": ordering, "lte": ordering,
+            },
+        },
+        "description": "Field-specific AND predicates. Missing fields fail comparisons, including neq. Use exists for presence; ordering uses numeric operands or aware ISO timestamps on TimeCreated.",
+    }
+
+
 def _evtx_query_properties() -> dict[str, Any]:
     """Shared input controls for direct and named Security queries."""
     return {
+        "where": _evtx_where_schema(),
+        "where_case_sensitive": {"type": "boolean", "default": True},
         "compact": {"type": "boolean", "default": False,
                     "description": "Compact rows with event references; selects structured output by default."},
         "fields": {"type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
@@ -318,6 +339,54 @@ def _evtx_query_properties() -> dict[str, Any]:
                    "description": "Continuation bound to the same source and query. Do not combine with offset."},
         "max_scan": {"type": "integer", "minimum": 1, "maximum": 1000000, "default": MAX_SCAN_EVENTS,
                      "description": "Maximum source records examined. A capped result reports an inexact total."},
+    }
+
+
+def _evtx_correlation_schema() -> dict[str, Any]:
+    controls = _evtx_query_properties()
+    return {
+        "type": "object", "additionalProperties": False,
+        "required": ["evtx_path", "logon_id", "start_time", "end_time"],
+        "properties": {
+            "evtx_path": {"type": "string"},
+            "logon_id": {"type": ["string", "integer"], "minimum": 0,
+                         "maximum": 18446744073709551615, "minLength": 1, "maxLength": 32},
+            "start_time": {"type": "string", "minLength": 1,
+                           "description": "Aware ISO time; required window cannot exceed seven days."},
+            "end_time": {"type": "string", "minLength": 1},
+            "event_ids": {"type": "array", "items": {"type": "integer"}},
+            "computer": {"type": "string", "minLength": 1},
+            **{key: controls[key] for key in ("limit", "offset", "cursor", "max_scan")},
+            "max_chars": {**controls["max_chars"], "default": COMPACT_RESPONSE_CHARS,
+                          "description": "MCP result JSON character budget, including metadata; default 12000."},
+        },
+    }
+
+
+def _evtx_export_schema() -> dict[str, Any]:
+    controls = _evtx_query_properties()
+    return {
+        "type": "object", "additionalProperties": False,
+        "required": ["evtx_path", "output_dir"],
+        "properties": {
+            "evtx_path": {"type": "string"},
+            "output_dir": {"type": "string", "minLength": 1,
+                           "description": "Explicit destination directory. A unique 0600 file is published without overwriting existing files."},
+            "format": {"type": "string", "enum": ["jsonl"], "default": "jsonl"},
+            "event_ids": {"type": "array", "items": {"type": "integer"}},
+            "start_time": {"type": "string", "minLength": 1},
+            "end_time": {"type": "string", "minLength": 1},
+            "contains": {"type": "array", "items": {"type": "string"}},
+            "not_contains": {"type": "array", "items": {"type": "string"}},
+            "provider": {"type": "string"},
+            "max_rows": {"type": "integer", "minimum": 1, "maximum": 1000000,
+                         "description": "Optional explicit export cap; a capped export reports incomplete."},
+            "preview_rows": {"type": "integer", "minimum": 0, "maximum": 100, "default": 10},
+            **{key: controls[key] for key in (
+                "where", "where_case_sensitive", "fields", "compact", "timestamp_precision", "max_scan")},
+            "max_chars": {**controls["max_chars"], "default": COMPACT_RESPONSE_CHARS,
+                          "description": "Response budget for metadata plus preview. Does not limit the exported file."},
+        },
     }
 
 
@@ -384,6 +453,18 @@ async def list_tools() -> list[Tool]:
                 },
                 "required": ["evtx_path", "event_type"],
             },
+        ),
+        Tool(
+            name="evtx_correlate_logon_id",
+            description="Find subject/target occurrences of one logon ID in an explicit time window (maximum seven days). Rows retain computer, role, original ID and event reference; matching IDs alone do not establish identity across hosts or reboots.",
+            inputSchema=_evtx_correlation_schema(),
+            outputSchema=EVTX_PAGE_SCHEMA,
+        ),
+        Tool(
+            name="evtx_export",
+            description="Persist all selected EVTX matches in a unique JSONL file with SHA-256 and a bounded preview. Explicit scan/row caps report incomplete; preview clipping does not discard file rows.",
+            inputSchema=_evtx_export_schema(),
+            outputSchema=EVTX_EXPORT_SCHEMA,
         ),
         Tool(
             name="evtx_get_event",
@@ -2258,7 +2339,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] |
             return result
         return [TextContent(type="text", text=result)]
     except Exception as e:
-        if name in {"evtx_search", "evtx_security_search", "evtx_get_event"}:
+        if name in {"evtx_search", "evtx_security_search", "evtx_get_event", "evtx_correlate_logon_id", "evtx_export"}:
             # Keep validation/read errors small; source data is never returned in a traceback.
             return evtx_error_response(getattr(e, "message", str(e)))
         logger.exception(f"Error executing tool {name}")
@@ -2307,6 +2388,8 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str | CallToolResult
             "timestamp_precision": args.get("timestamp_precision", "full"),
             "cursor": args.get("cursor"),
             "max_scan": args.get("max_scan", MAX_SCAN_EVENTS),
+            "where": args.get("where"),
+            "where_case_sensitive": args.get("where_case_sensitive", True),
         }
         if name == "evtx_search":
             start_time = end_time = None
@@ -2327,6 +2410,56 @@ async def _execute_tool(name: str, args: dict[str, Any]) -> str | CallToolResult
         if response.structuredContent is not None:
             validate_json_schema(response.structuredContent, EVTX_PAGE_SCHEMA)
         return response
+
+    elif name == "evtx_correlate_logon_id":
+        from .parsers import correlate_evtx_logon_id
+
+        validate_json_schema(args, _evtx_correlation_schema())
+        if "cursor" in args and "offset" in args:
+            raise ValueError("Supply cursor or offset, not both")
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        page = correlate_evtx_logon_id(
+            args["evtx_path"], args["logon_id"],
+            datetime.fromisoformat(args["start_time"].replace("Z", "+00:00")),
+            datetime.fromisoformat(args["end_time"].replace("Z", "+00:00")),
+            event_ids=args.get("event_ids"), computer=args.get("computer"),
+            limit=args.get("limit", MAX_EVTX_RESULTS), offset=args.get("offset", 0),
+            cursor=args.get("cursor"), max_scan=args.get("max_scan", MAX_SCAN_EVENTS),
+        )
+        page["result_kind"] = "logon_correlation"
+        response = evtx_query_response(page, max_chars=max_chars, structured=True)
+        validate_json_schema(response.structuredContent, EVTX_PAGE_SCHEMA)
+        return response
+
+    elif name == "evtx_export":
+        from .parsers.evtx_export import export_evtx_events
+
+        validate_json_schema(args, _evtx_export_schema())
+        max_chars = args.get("max_chars", COMPACT_RESPONSE_CHARS)
+        validate_budget(max_chars)
+        prepared_response = None
+
+        def prepare_response(data):
+            nonlocal prepared_response
+            prepared_response = evtx_export_response(data, max_chars=max_chars)
+            validate_json_schema(prepared_response.structuredContent, EVTX_EXPORT_SCHEMA)
+
+        export_evtx_events(
+            args["evtx_path"], args["output_dir"],
+            start_time=datetime.fromisoformat(args["start_time"].replace("Z", "+00:00")) if args.get("start_time") else None,
+            end_time=datetime.fromisoformat(args["end_time"].replace("Z", "+00:00")) if args.get("end_time") else None,
+            event_ids=args.get("event_ids"), contains=args.get("contains"),
+            not_contains=args.get("not_contains"), provider=args.get("provider"),
+            where=args.get("where"), where_case_sensitive=args.get("where_case_sensitive", True),
+            fields=args.get("fields"), compact=args.get("compact", False),
+            timestamp_precision=args.get("timestamp_precision", "full"),
+            max_scan=args.get("max_scan", MAX_SCAN_EVENTS), max_rows=args.get("max_rows"),
+            preview_rows=args.get("preview_rows", 10), validate_result=prepare_response,
+        )
+        if prepared_response is None:
+            raise RuntimeError("Exporter did not validate a response before publishing")
+        return prepared_response
 
     elif name == "evtx_get_event":
         max_chars = args.get("max_chars", MAX_RESPONSE_CHARS)

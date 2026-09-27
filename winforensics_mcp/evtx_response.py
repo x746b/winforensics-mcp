@@ -25,6 +25,7 @@ EVTX_PAGE_SCHEMA: dict[str, Any] = {
         "next_offset": {"type": ["integer", "null"], "minimum": 0},
         "next_cursor": {"type": ["string", "null"]},
         "scan_complete": {"type": "boolean"},
+        "time_filter_errors": {"type": "integer", "minimum": 0},
         "total_matched_exact": {"type": "boolean"},
         "result_set_complete": {"type": "boolean"},
         "payload_clipped": {"type": "boolean"},
@@ -39,6 +40,31 @@ EVTX_DETAIL_SCHEMA: dict[str, Any] = {
     "properties": {
         "event": {"type": "object"},
         "payload_clipped": {"const": False},
+        "serialized_chars": {"type": "integer", "minimum": 0},
+        "returned_chars": {"type": "integer", "minimum": 0},
+    },
+}
+
+EVTX_EXPORT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": [
+        "path", "sha256", "exported_rows", "exported_bytes", "export_complete",
+        "scan_complete", "export_limit_hit", "preview", "preview_returned",
+        "preview_clipped", "payload_clipped", "serialized_chars", "returned_chars",
+    ],
+    "properties": {
+        "path": {"type": "string"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "exported_rows": {"type": "integer", "minimum": 0},
+        "exported_bytes": {"type": "integer", "minimum": 0},
+        "export_complete": {"type": "boolean"},
+        "scan_complete": {"type": "boolean"},
+        "time_filter_errors": {"type": "integer", "minimum": 0},
+        "export_limit_hit": {"type": "boolean"},
+        "preview": {"type": "array", "items": {"type": "object"}},
+        "preview_returned": {"type": "integer", "minimum": 0},
+        "preview_clipped": {"type": "boolean"},
+        "payload_clipped": {"type": "boolean"},
         "serialized_chars": {"type": "integer", "minimum": 0},
         "returned_chars": {"type": "integer", "minimum": 0},
     },
@@ -66,13 +92,20 @@ def evtx_error_response(message: str) -> CallToolResult:
 def _result(data: dict[str, Any], structured: bool) -> CallToolResult:
     if structured:
         if "events" in data:
-            summary = f"Returned {data['returned']} EVTX events."
+            label = "logon-ID matches" if data.get("result_kind") == "logon_correlation" else "EVTX events"
+            summary = f"Returned {data['returned']} {label}."
             if data["payload_clipped"]:
                 summary += " Response budget reached; follow next_cursor."
             elif data.get("next_cursor"):
                 summary += " Follow next_cursor for more events."
             if not data.get("total_matched_exact", True):
                 summary += " Match count is a lower bound; inspect scan diagnostics."
+        elif "exported_rows" in data:
+            summary = f"Exported {data['exported_rows']} rows to JSONL; preview contains {data['preview_returned']} rows."
+            if not data["export_complete"]:
+                summary += " Export is incomplete; inspect scan and row-limit diagnostics."
+            if data["preview_clipped"]:
+                summary += " Response budget shortened only the preview."
         else:
             summary = "Full normalized EVTX event."
         return CallToolResult(
@@ -161,3 +194,30 @@ def evtx_detail_response(event: dict[str, Any], *, max_chars: int = MAX_RESPONSE
             "evtx_search. The event was not shortened."
         )
     return result
+
+
+def evtx_export_response(data: dict[str, Any], *, max_chars: int = COMPACT_RESPONSE_CHARS) -> CallToolResult:
+    """Budget only a preview; validate before the exporter publishes its file."""
+    validate_budget(max_chars)
+    result_data = {
+        **data, "preview": list(data["preview"]),
+        "preview_available": len(data["preview"]), "preview_returned": len(data["preview"]),
+        "preview_clipped": False, "payload_clipped": False,
+        "serialized_chars": 0, "returned_chars": 0,
+    }
+    result = _measure(result_data, True, original=True)
+    if result_data["returned_chars"] <= max_chars:
+        return result
+    original_chars = result_data["serialized_chars"]
+    while result_data["preview"]:
+        result_data["preview"].pop()
+        result_data["preview_returned"] = len(result_data["preview"])
+        result_data["preview_clipped"] = result_data["payload_clipped"] = True
+        result_data["serialized_chars"] = original_chars
+        result = _measure(result_data, True)
+        if result_data["returned_chars"] <= max_chars:
+            return result
+    raise ValueError(
+        "Export metadata exceeds max_chars; increase max_chars or shorten query/path metadata. "
+        "No export file was published."
+    )

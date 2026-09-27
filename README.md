@@ -338,6 +338,8 @@ The `hunt_ioc` tool searches Prefetch, Amcache, SRUM, MFT, USN, Browser, EVTX, a
 | `evtx_get_stats` | Get event counts, time range, Event ID distribution |
 | `evtx_search` | Search with filters, compact field projection, response budgets, and stable continuation |
 | `evtx_get_event` | Retrieve a full normalized event using its source-bound reference |
+| `evtx_correlate_logon_id` | Join subject/target LUID occurrences within an explicit time window |
+| `evtx_export` | Persist filtered JSONL with a hash, completion diagnostics, and bounded preview |
 | `evtx_security_search` | Pre-built security event searches (logon, process creation, etc.) |
 | `evtx_attack_summary` | Compact TSV summary for rapid triage - one line per event, attack-relevant columns only |
 | `evtx_explain_event_id` | Get Event ID description |
@@ -464,9 +466,10 @@ start/end range. Raw substring filters retain their existing semantics.
 Follow `next_cursor` with the same source, filters, projection, precision, and
 `max_scan`; change `limit` or `max_chars` as needed. Do not supply `offset` and
 `cursor` together. Legacy `next_offset` is also available. Cursors bind to the
-resolved source path, size, and nanosecond modification time; they reject a
-changed source or query. These references detect ordinary file changes, not
-forensic tampering that preserves file metadata. Preserve/hash source evidence
+resolved source path, size, nanosecond modification/change times, and device/inode
+identity; they reject a changed source or query. File replacement with preserved
+size and modification time invalidates the cache and references. These are
+metadata checks, not a content-hash verification; preserve/hash source evidence
 separately. Results follow physical file-record order, which need not be time
 order. A compact page does not automatically prioritize rare events.
 
@@ -483,8 +486,9 @@ bound to the evidence source, not an authorization mechanism.
 | `scan_complete` | Parser reached end of source. Check `parse_errors` as well. |
 | `scan_limit_hit` | Scan stopped at `max_scan` with additional source records remaining. |
 | `scanned_records`, `parse_errors` | Examined record slots and parser failures; malformed records are not silently treated as absent evidence. |
-| `total_matched_exact` | Source scan finished without parser failures. |
-| `result_set_complete` | Requested page reached the matching stream's end before response budgeting, with a complete error-free scan. |
+| `time_filter_errors` | Records whose missing/invalid timestamp prevented application of a requested time filter. |
+| `total_matched_exact` | Source scan finished without parser failures or uncertain time-filter exclusions. |
+| `result_set_complete` | Requested page reached the matching stream's end before response budgeting, with an exact, error-free scan. |
 | `payload_clipped` | Response budget omitted whole rows from the requested page. Follow continuation to retrieve them. |
 | `truncated` | Compatibility flag for more page rows, a scan cap, or response-budget clipping; use explicit diagnostics for completeness. |
 | `serialized_chars` | Size of the original requested MCP result before whole-row budget fitting. |
@@ -518,3 +522,123 @@ Holmes artifact integration tests are opt-in: set `WINFORENSICS_HOLMES_ROOT` to
 the external reproduction directory containing `borrowed-name/` and
 `last-light/`, then run the EVTX tests. No CTF archives or evidence exports are
 included in the repository.
+
+### Field-specific EVTX filters
+
+Use `where` on `evtx_search`, `evtx_security_search`, or `evtx_export` when a
+condition belongs to one field. `contains` and `not_contains` still search the
+whole raw record. For example, this query keeps a password-reset event whose
+**target** is Administrator when its **subject** is another account:
+
+```json
+{
+  "evtx_path": "/evidence/Security.evtx",
+  "event_ids": [4724],
+  "where": {"EventData.SubjectUserName": {"neq": "Administrator"}},
+  "compact": true,
+  "fields": ["EventID", "TimeCreated", "EventData.SubjectUserName", "EventData.TargetUserName", "EventData.SubjectLogonId"]
+}
+```
+
+Predicates use the same canonical paths and unambiguous aliases as projection.
+All field/operator conditions are ANDed before counting, paging, and projection.
+Predicates target stored normalized fields; `event_ref`, `timestamp_second`, and
+`_raw_xml` are not predicate targets.
+`where_case_sensitive` defaults to true; false applies Unicode case folding to
+string equality/membership. Changing predicates or case sensitivity invalidates
+a continuation cursor.
+
+| Operator | Contract |
+|---|---|
+| `eq`, `neq` | Scalar equality/inequality without string-to-number coercion. Boolean values are distinct from integers; numeric integers/floats compare numerically. |
+| `in` | Membership in a nonempty array of scalars, with the same equality rules. |
+| `exists` | Boolean presence test. Explicit null and empty string count as present. |
+| `gt`, `gte`, `lt`, `lte` | Numeric comparison with a numeric operand, or an aware ISO timestamp operand on `TimeCreated`/`System.TimeCreated`. |
+
+A missing field fails all comparisons, including `neq`; select missing fields
+with `exists: false`. Explicit null matches `eq: null`. Finite decimal/scientific
+numeric strings can participate in numeric ordering; hex identifiers are not
+automatically converted. String equality remains exact unless case folding is
+requested. A present incompatible ordering value (including null) is an error,
+not a silently discarded record. All clauses are evaluated for each candidate
+selected by the ordinary event/time/raw-text filters, so another false clause
+does not conceal invalid types. Container fields support presence tests, not
+scalar comparisons. Unsupported operators and malformed operands fail even when
+no records match. Timestamp filtering retains the parser's microsecond comparison
+precision; the original timestamp string is still returned unchanged.
+
+### Logon-ID correlation
+
+`evtx_correlate_logon_id` lists subject and target occurrences of one LUID in an
+explicit, inclusive time window of at most seven days:
+
+```json
+{
+  "evtx_path": "/evidence/Security.evtx",
+  "logon_id": "0x3f213b",
+  "start_time": "2026-09-09T22:30:00Z",
+  "end_time": "2026-09-09T22:45:00Z",
+  "event_ids": [4624, 5136],
+  "max_chars": 12000
+}
+```
+
+Inputs accept unsigned 64-bit integers, decimal strings, or `0x`-prefixed hex.
+Rows retain the original `logon_id` and also expose `normalized_logon_id` as
+lowercase unpadded hex. Each includes `role` (`subject` or `target`), `user`,
+`domain`, `logon_type`, `process`, `ip`, `object`, `attribute`, and the event's
+system identifiers and `event_ref`. Unavailable contextual fields are null.
+An event matching both roles produces two rows. Pagination and counts refer to
+these role rows; `event_ref` still opens the single original event.
+
+The optional `computer` filter is case-insensitive. Every result retains its
+source computer: equal IDs do not establish a shared identity across computers
+or reboots. Ordering is physical record order, with subject before target in
+the same event. `limit`, `offset`/`cursor`, `max_scan`, and `max_chars` use the
+existing query semantics; changing the ID, time window, computer, or event filter
+requires a fresh cursor. The tool always returns native structured content.
+
+### Complete filtered JSONL exports
+
+`evtx_export` persists the selected matches independently of its response preview:
+
+```json
+{
+  "evtx_path": "/evidence/Security.evtx",
+  "event_ids": [4723, 4724, 4738],
+  "output_dir": "/analysis/triage/evtx",
+  "format": "jsonl",
+  "preview_rows": 10,
+  "max_chars": 12000
+}
+```
+
+The destination directory is explicit and may be created if missing. Each export
+uses a unique `evtx-export-*.jsonl` name and mode 0600. It is written and fsynced as
+a temporary file in that directory, then published with a same-filesystem hard
+link that cannot overwrite an existing destination. The filesystem must support
+hard links. Exceptions clean up files allocated by the current call; unrelated
+files and source evidence are never overwritten. Response metadata is validated
+against the budget before publication.
+
+Each UTF-8 JSONL row ends with a newline. `path`, `sha256`, `exported_rows`, and
+`exported_bytes` describe the persisted file. `source`, `query`, and `query_ref`
+record provenance and selection. The prepared query reuses the bounded parser
+cache, evaluates filters once, and projects rows lazily while writing; export
+does not repeatedly scan all matches for each output page.
+
+`fields`, `compact`, `timestamp_precision`, `where`, and ordinary query filters
+apply to the file as well as its preview. There is no `offset`, page `limit`, or
+cursor on export: it starts at the first selected match. Optional `max_rows`
+explicitly caps written rows. `export_limit_hit` is true only when another match
+exists beyond that cap. `export_complete` is false for a row cap, scan cap, parser errors, or uncertain
+time-filter exclusions. Inspect `scan_complete`, `total_matched_exact`,
+`parse_errors`, and `time_filter_errors` before treating an export as exhaustive.
+
+`preview_rows` is 0–100 (default 10). The response can shorten that preview further
+to fit `max_chars` (default 12,000), reporting `preview_available`,
+`preview_returned`, `preview_clipped`, and `payload_clipped`. In this tool,
+`payload_clipped` describes preview delivery only; it does not remove rows from
+the file or change `export_complete`. If even metadata cannot fit, publication
+fails explicitly; increase the response budget. The SHA-256 covers every byte
+written, including newlines, regardless of preview size.
