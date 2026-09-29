@@ -135,28 +135,34 @@ uv run python -m winforensics_mcp.server
 
 ---
 
-## Adding to Claude CLI
+## Add to an MCP client
 
-Installed from PyPI
+Register `winforensics-mcp` as a local **stdio** server in your MCP client's settings. Configuration format and location depend on the client. For clients that accept `mcpServers` JSON, a PyPI install (`uv tool install winforensics-mcp`) looks like this:
 
-```bash
-claude mcp add winforensics-mcp --scope user -- uv run winforensics-mcp
+```json
+{
+  "mcpServers": {
+    "winforensics-mcp": {
+      "command": "winforensics-mcp"
+    }
+  }
+}
 ```
 
-Installed from sources
+For a source checkout (`uv sync`), use:
 
-```bash
-claude mcp add winforensics-mcp \
-  --scope user \
-  -- uv run --directory /path/to/winforensics-mcp python -m winforensics_mcp.server
+```json
+{
+  "mcpServers": {
+    "winforensics-mcp": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/winforensics-mcp", "python", "-m", "winforensics_mcp.server"]
+    }
+  }
+}
 ```
 
-Verify:
-
-```bash
-claude mcp list
-# Should show winforensics-mcp
-```
+Replace the example path with the absolute path to your checkout. If your client uses a different configuration format, enter the same command and arguments through its MCP server settings. Make sure `winforensics-mcp` or `uv`, respectively, is on the client's `PATH`, then use the client's MCP server list to confirm it connects.
 
 ---
 
@@ -423,9 +429,7 @@ For another installation, set `WINFORENSICS_SIDR_PATH` to a SIDR 0.9.2 executabl
 
 ### Remove MCP Server
 
-```bash
-claude mcp remove winforensics-mcp --scope user
-```
+Remove the `winforensics-mcp` entry from your MCP client's server settings.
 
 ---
 
